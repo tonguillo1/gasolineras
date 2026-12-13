@@ -59,9 +59,10 @@ journalctl -u gasolineras-bot -f
   al mismo ritmo al que publica el ministerio.
 - **No necesita puertos abiertos ni TLS**: habla con Telegram por *long polling*,
   conexion saliente. No expongas nada.
-- **Salida a Internet necesaria**: `sedeaplicaciones.minetur.gob.es`,
-  `api.telegram.org` y, para `/ruta`, `router.project-osrm.org` y
-  `nominatim.openstreetmap.org`.
+- **Salida a Internet necesaria**: `geoportalgasolineras.es` (la fuente de
+  precios), `api.telegram.org` y, para `/ruta`, `router.project-osrm.org` y
+  `nominatim.openstreetmap.org`. `sedeaplicaciones.minetur.gob.es` solo hace
+  falta si algún día vuelve el servicio REST de respaldo.
 - `MemoryMax=400M` corta por lo sano si algo se desmadra. Si el padron crece,
   sube el limite antes de que systemd mate el servicio.
 - Este bot no es critico: no lo metas en el mismo contenedor que nada de

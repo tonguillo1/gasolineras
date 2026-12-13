@@ -11,13 +11,25 @@ Ecológica.
    24 h
 ```
 
-## Por qué la API oficial y no scrapear un visor
+## De dónde salen los datos
 
-Los mapas de prensa que circulan (Datadista y compañía) pintan estos mismos datos.
-La fuente es la [API REST del MITECO](https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/Help):
-pública, sin clave, actualizada cada 30 minutos. Da además horarios, tipo de venta,
-margen de la vía e `IDEESS` estable, que los visores no exponen. Scrapear HTML
-ajeno sería más frágil y daría menos.
+Dos fuentes oficiales del mismo padrón, probadas en este orden:
+
+1. **El fichero del geoportal del ministerio** —
+   `https://geoportalgasolineras.es/resources/files/preciosEESS_es.xls`
+   Excel 97, ~7,9 MB, unas 11.400 estaciones, actualizado cada hora. Es la
+   fuente que se usa hoy.
+2. **El servicio REST de la sede**, que era el original. En diciembre de 2026
+   dejó de responder: devuelve 503 en todas sus rutas, `/Help` incluida,
+   mientras la raíz del host sigue dando 200. El ministerio está moviendo
+   `minetur.gob.es` a `serviciosmin.gob.es` (`sede.minetur.gob.es` ya redirige,
+   y el geoportal declara su sede en `energia.serviciosmin.gob.es`), así que
+   puede volver en otra dirección. Se conserva como respaldo: si vuelve, el bot
+   lo aprovecha sin tocar nada.
+
+Los visores de prensa que circulan (Datadista y compañía) pintan este mismo
+padrón, pero **no sirven como fuente**: preprocesan en su backend y publican un
+fichero propio que responde 403 si lo pides desde fuera.
 
 ## Uso
 
@@ -48,7 +60,7 @@ Despliegue en LXC con systemd: **[`deploy/README.md`](deploy/README.md)**.
 No necesita puertos abiertos, ni TLS, ni cron.
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # incluye xlrd
 export TELEGRAM_TOKEN=...          # de @BotFather
 export GASOLINERAS_ALLOWED_IDS=... # tu ID de @userinfobot, recomendado
 .venv/bin/python bot.py
@@ -61,12 +73,13 @@ que `fuente.py` y `horarios.py` parezcan más complicados de lo necesario:
 
 | Rareza | Consecuencia |
 |---|---|
-| El endpoint lleva barra: `/EstacionesTerrestres/FiltroProvincia/08` | Sin ella responde **404 con HTML**, no JSON |
-| Las respuestas traen **BOM UTF-8** | `json.loads` falla sin `utf-8-sig` |
 | Decimal con **coma**, campo vacío = producto no servido | Normalización obligatoria |
-| `/Listados/Provincias/` devuelve **`IDPovincia`** (typo en origen) | Pero dentro de la estación el campo sí es `IDProvincia` |
-| Los nombres de `/Listados/ProductosPetroliferos` no coinciden con las claves de precio | `Gasóleo A habitual` vs `Precio Gasoleo A`: el mapeo es manual |
 | Hay estaciones sin coordenadas | Se descartan: no sirven para buscar por cercanía |
+| Las columnas de precio se llaman distinto en cada fuente | `Precio gasóleo A` en el XLS, `Precio Gasoleo A` en el REST: se normalizan (minúsculas, sin tildes) antes de mapearlas |
+| El XLS empieza con filas de metadatos antes de la cabecera | La cabecera se busca, no se da por fija |
+| El REST necesita barra final | Sin ella responde **404 con HTML**, no JSON |
+| Las respuestas del REST traen **BOM UTF-8** | `json.loads` falla sin `utf-8-sig` |
+| `/Listados/Provincias/` devuelve **`IDPovincia`** (typo en origen) | Pero dentro de la estación el campo sí es `IDProvincia` |
 
 ### Horarios
 

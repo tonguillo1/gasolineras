@@ -1,31 +1,25 @@
-"""No es un test unitario: mide el parser contra TODOS los horarios reales."""
-import sys, pathlib, json, glob, collections
+"""No es un test unitario: mide el parser de horarios contra TODO el padron real.
+
+    python3 tests/cobertura.py ~/.cache/gasolineras/preciosEESS.xls
+"""
+import sys, pathlib, collections
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from gasolineras import horarios
+from gasolineras import fuente, horarios
 
-f = glob.glob(sys.argv[1])[0]
-L = json.load(open(f, encoding="utf-8-sig"))["ListaEESSPrecio"]
-crudos = [e["Horario"].strip() for e in L]
+crudo = pathlib.Path(sys.argv[1]).read_bytes()
+est, fecha = fuente.estaciones_de_hoja(fuente._hoja_xls(crudo))
+print(f"fuente {fecha}: {len(est)} estaciones\n")
 
-no_fiables, sin_tramos, ok = [], [], 0
-for c in crudos:
-    h = horarios.parse(c)
-    if not h.fiable:
-        no_fiables.append(c)
-    elif not any(h.tramos.values()):
-        sin_tramos.append(c)
-    else:
-        ok += 1
-
-print(f"estaciones            : {len(crudos)}")
-print(f"parseadas con franjas : {ok}  ({100*ok/len(crudos):.1f}%)")
-print(f"marcadas no fiables   : {len(no_fiables)}  ({100*len(no_fiables)/len(crudos):.1f}%)")
-print(f"fiables pero vacias   : {len(sin_tramos)}  <-- deberia ser 0")
-print()
-print("=== muestras de no fiable (deben ser de un solo dia o ilegibles) ===")
+no_fiables = [e.horario.crudo for e in est if not e.horario.fiable]
+vacias = [e.horario.crudo for e in est if e.horario.fiable and not any(e.horario.tramos.values())]
+ok = len(est) - len(no_fiables) - len(vacias)
+print(f"parseadas con franjas : {ok}  ({100*ok/len(est):.1f}%)")
+print(f"marcadas no fiables   : {len(no_fiables)}  ({100*len(no_fiables)/len(est):.1f}%)")
+print(f"fiables pero vacias   : {len(vacias)}  <-- deberia ser 0")
+print("\n=== no fiables mas frecuentes ===")
 for c, n in collections.Counter(no_fiables).most_common(8):
     print(f"  {n:5}  {c!r}")
-if sin_tramos:
+if vacias:
     print("\n=== FALLO: fiables sin franjas ===")
-    for c, n in collections.Counter(sin_tramos).most_common(15):
+    for c, n in collections.Counter(vacias).most_common(10):
         print(f"  {n:5}  {c!r}")

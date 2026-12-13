@@ -35,6 +35,9 @@ class _Resp:
 
 
 class TestCache(unittest.TestCase):
+    """Comprueban el respaldo REST: el XLS del geoportal se deja fallar a
+    proposito sirviendo algo que no empieza por la firma OLE2."""
+
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         fuente.CACHE_DIR = self.tmp
@@ -44,35 +47,39 @@ class TestCache(unittest.TestCase):
         urllib.request.urlopen = self.original
 
     def _servir(self, cuerpo):
-        urllib.request.urlopen = lambda *a, **k: _Resp(cuerpo)
+        """Sirve `cuerpo` al REST y un fichero invalido al geoportal."""
+        def responder(req, *a, **k):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            return _Resp(b"no soy un xls" if url.endswith(".xls") else cuerpo)
+        urllib.request.urlopen = responder
 
     def test_una_pagina_de_error_con_http_200_no_machaca_la_cache(self):
         """El IIS del ministerio sirve HTML cuando falla. Si llegara con 200, no
         debe sobrescribir los ultimos datos buenos ni dejar el bot sin precios."""
         self._servir(_respuesta([_registro("BUENA", 41.5, 2.0, "1,500")]))
-        est, _ = fuente.cargar("08")
+        est, _ = fuente.cargar()
         self.assertEqual(len(est), 1)
 
         fuente.CACHE_TTL = 0  # forzar que intente refrescar
         self._servir(b"<!DOCTYPE HTML><HTML><TITLE>Service Unavailable</TITLE></HTML>")
-        est2, _ = fuente.cargar("08")
+        est2, _ = fuente.cargar()
         self.assertEqual([e.rotulo for e in est2], ["BUENA"])
         guardado = list(self.tmp.glob("*.json"))[0].read_bytes()
         self.assertIn(b"ResultadoConsulta", guardado)
 
     def test_json_valido_pero_sin_resultado_ok_tampoco_se_cachea(self):
         self._servir(_respuesta([_registro("BUENA", 41.5, 2.0, "1,500")]))
-        fuente.cargar("08")
+        fuente.cargar()
         fuente.CACHE_TTL = 0
         self._servir(json.dumps({"ResultadoConsulta": "KO"}).encode())
-        est, _ = fuente.cargar("08")
+        est, _ = fuente.cargar()
         self.assertEqual([e.rotulo for e in est], ["BUENA"])
 
     def test_sin_cache_previa_el_fallo_se_propaga(self):
         fuente.CACHE_TTL = 0
         self._servir(b"<HTML>roto</HTML>")
         with self.assertRaises(fuente.FuenteError):
-            fuente.cargar("08")
+            fuente.cargar()
 
 
 class TestEdad(unittest.TestCase):
@@ -122,6 +129,83 @@ class TestOrden(unittest.TestCase):
         lejos = (41.2000, 1.7000)  # bastante mas de 10 km
         est = [_est("esclat", ESCLAT_RUBI, 1.600), _est("lejana", lejos, 1.100)]
         self.assertEqual(self._primera(est, True), "esclat")
+
+
+class _Celda:
+    def __init__(self, v): self.value = v
+
+
+class _Hoja:
+    """Imita lo justo de una hoja de xlrd: nrows y row()."""
+
+    def __init__(self, filas):
+        self._filas = filas
+        self.nrows = len(filas)
+
+    def row(self, i):
+        return [_Celda(v) for v in self._filas[i]]
+
+
+# Cabecera tal como la escribe el geoportal: minusculas y con tildes, distinta
+# de la del REST ('Precio Gasoleo A'), de ahi que se normalice.
+CABECERA = ["Provincia", "Municipio", "Localidad", "Código postal", "Dirección",
+            "Margen", "Longitud", "Latitud", "Toma de datos",
+            "Precio gasolina 95 E5", "Precio gasóleo A", "Rótulo", "Horario"]
+METADATOS = [["Fecha:", "14/12/2026 00:00"], ["Descripción:", "Archivo de todos los productos"],
+             ["Siglas:", "Margen - D: Derecho"]]
+
+
+def _hoja(*filas):
+    return _Hoja([*METADATOS, CABECERA, *filas])
+
+
+def _fila(muni="RUBÍ", lon="2,031472", lat="41,478528", g95="1,349", goa="1,489",
+          rotulo="ESCLATOIL", horario="L-D: 24H"):
+    return ["BARCELONA", muni, muni, "08191", "CARRETERA C1413A KM. 9,4", "D",
+            lon, lat, "11/12/2026 17:00", g95, goa, rotulo, horario]
+
+
+class TestHojaGeoportal(unittest.TestCase):
+    def test_lee_fecha_y_estaciones_saltando_los_metadatos(self):
+        est, fecha = fuente.estaciones_de_hoja(_hoja(_fila()))
+        self.assertEqual(fecha, "14/12/2026 00:00")
+        self.assertEqual(len(est), 1)
+        self.assertEqual(est[0].rotulo, "ESCLATOIL")
+        self.assertEqual(est[0].municipio, "RUBÍ")
+
+    def test_mapea_los_precios_pese_a_tildes_y_mayusculas(self):
+        est, _ = fuente.estaciones_de_hoja(_hoja(_fila()))
+        self.assertAlmostEqual(est[0].precio("g95"), 1.349)
+        self.assertAlmostEqual(est[0].precio("goa"), 1.489)
+        self.assertIsNone(est[0].precio("glp"))  # columna ausente en esta hoja
+
+    def test_coordenadas_con_coma_decimal(self):
+        est, _ = fuente.estaciones_de_hoja(_hoja(_fila()))
+        self.assertAlmostEqual(est[0].lat, 41.478528, places=6)
+        self.assertAlmostEqual(est[0].lon, 2.031472, places=6)
+
+    def test_descarta_filas_sin_coordenadas(self):
+        est, _ = fuente.estaciones_de_hoja(_hoja(_fila(lat="", lon=""), _fila()))
+        self.assertEqual(len(est), 1)
+
+    def test_descarta_filas_sin_ningun_precio(self):
+        est, _ = fuente.estaciones_de_hoja(_hoja(_fila(g95="", goa="")))
+        self.assertEqual(est, [])
+
+    def test_el_horario_se_parsea(self):
+        est, _ = fuente.estaciones_de_hoja(_hoja(_fila(horario="L-V: 09:00-14:00 y 16:00-19:00")))
+        self.assertTrue(est[0].horario.fiable)
+        self.assertIs(est[0].abierta(datetime(2026, 12, 14, 15, 0, tzinfo=TZ_PENINSULA)), False)
+        self.assertIs(est[0].abierta(datetime(2026, 12, 14, 17, 0, tzinfo=TZ_PENINSULA)), True)
+
+    def test_sin_cabecera_falla_en_vez_de_devolver_nada(self):
+        with self.assertRaises(fuente.FuenteError):
+            fuente.estaciones_de_hoja(_Hoja([["algo", "raro"], ["otra", "cosa"]]))
+
+    def test_si_falta_una_columna_obligatoria_falla(self):
+        cab = [c for c in CABECERA if c != "Latitud"]
+        with self.assertRaises(fuente.FuenteError):
+            fuente.estaciones_de_hoja(_Hoja([*METADATOS, cab, _fila()[:len(cab)]]))
 
 
 if __name__ == "__main__":
