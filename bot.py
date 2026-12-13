@@ -19,6 +19,8 @@ from pathlib import Path
 
 from telegram import Update
 from telegram.constants import ParseMode
+from datetime import timedelta
+
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from gasolineras import consulta, fuente, geo
@@ -31,7 +33,12 @@ PERMITIDOS = {int(x) for x in os.environ.get("GASOLINERAS_ALLOWED_IDS", "").repl
 PREFS = fuente.CACHE_DIR / "prefs.json"
 MEM_TTL = 1800  # mismo ritmo al que publica la fuente
 
-DEFECTOS = {"producto": "goa", "radio": 10.0, "solo_abiertas": True}
+DEFECTOS = {"producto": "goa", "radio": 10.0, "solo_abiertas": True, "orden": "coste"}
+
+# A partir de cuanto se avisa de que los precios no son recientes. La fuente
+# publica cada 30 min, asi que una hora larga sin actualizar ya es senal de que
+# su servicio esta caido y se esta sirviendo la copia local.
+AVISAR_DESDE = timedelta(hours=2)
 
 # ------------------------------------------------------------------ datos
 
@@ -136,12 +143,29 @@ def _linea(inf: consulta.Informe, r: consulta.Resultado, trayecto: bool) -> str:
     )
 
 
+def _aviso_antiguedad(fecha_fuente: str) -> str:
+    """Advierte en grande cuando los precios no son de ahora.
+
+    Sin esto, una caida del servicio del ministerio se traduce en precios de
+    hace dias presentados como si fueran actuales."""
+    e = fuente.edad(fecha_fuente)
+    if e is None or e < AVISAR_DESDE:
+        return ""
+    horas = e.total_seconds() / 3600
+    cuanto = f"{horas:.0f} h" if horas < 48 else f"{horas / 24:.0f} dias"
+    return (
+        f"⚠️ <b>Precios de hace {cuanto}.</b> El servicio del ministerio no esta "
+        f"respondiendo y te estoy dando la ultima copia que tengo.\n\n"
+    )
+
+
 def _cabecera(inf: consulta.Informe, titulo: str) -> str:
     nombre = fuente.PRODUCTOS[inf.producto][1]
     if inf.media is None:
         return f"<b>{titulo}</b>\nNo hay ninguna estacion con {nombre} en ese ambito."
     cerradas = f" · {inf.n_descartadas_cerradas} cerradas ahora" if inf.n_descartadas_cerradas else ""
     return (
+        f"{_aviso_antiguedad(inf.fecha_fuente)}"
         f"<b>{titulo}</b>\n"
         f"{nombre} · {inf.n_consideradas} estaciones{cerradas}\n"
         f"media {inf.media:.3f} · rango {inf.minimo:.3f}–{inf.maximo:.3f} €/L\n"
@@ -154,6 +178,11 @@ def _responder(inf: consulta.Informe, titulo: str, trayecto: bool = False) -> st
     partes += [_linea(inf, r, trayecto) for r in inf.resultados]
     if any(r.abierta is None for r in inf.resultados):
         partes.append("⚪ = la estacion declara un horario incompleto al ministerio; no puedo confirmar que este abierta.")
+    if inf.resultados and inf.minimo is not None and inf.resultados[0].precio > inf.minimo + 1e-9:
+        partes.append(
+            f"ℹ️ La mas barata del ambito esta a {inf.minimo:.3f} €/L, pero queda mas lejos y el "
+            f"desvio se come la diferencia. Con <code>/orden precio</code> ordeno solo por precio."
+        )
     return "\n\n".join(partes)
 
 
@@ -167,6 +196,7 @@ AYUDA = """<b>Gasolineras baratas</b>
 /producto goa — que carburante miro: {prods}
 /radio 15 — radio de busqueda en km
 /abiertas — alternar si descarto las cerradas
+/orden precio — ordenar solo por precio, sin descontar el desvio
 /ajustes — ver como lo tienes
 
 El ranking de cercania descuenta lo que cuesta el desvio (ida y vuelta a {consumo} L/100 km), asi que no te manda 12 km por dos centimos. En trayecto no se descuenta: el camino ya lo haces.
@@ -191,6 +221,7 @@ async def cmd_ajustes(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"Producto: {fuente.PRODUCTOS[p['producto']][1]} ({p['producto']})\n"
         f"Radio: {p['radio']:.0f} km\n"
         f"Descartar cerradas: {'si' if p['solo_abiertas'] else 'no'}\n"
+        f"Orden: {p['orden']}\n"
         f"Hora peninsular ahora: {ahora():%H:%M}"
     )
 
@@ -231,6 +262,25 @@ async def cmd_abiertas(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def cmd_orden(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not autorizado(update):
+        return
+    arg = (ctx.args[0].lower() if ctx.args else "")
+    if arg not in ("precio", "coste"):
+        p = _prefs(update.effective_user.id)
+        await update.message.reply_text(
+            f"Ahora mismo: {p['orden']}.\n"
+            "/orden precio — las mas baratas, me da igual lo lejos que esten\n"
+            "/orden coste — descuenta lo que cuesta el desvio (por defecto)"
+        )
+        return
+    _guardar_pref(update.effective_user.id, "orden", arg)
+    await update.message.reply_text(
+        "Ordeno solo por precio." if arg == "precio"
+        else "Ordeno descontando el coste del desvio."
+    )
+
+
 async def recibir_ubicacion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
         return
@@ -242,6 +292,7 @@ async def recibir_ubicacion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
         inf = await asyncio.to_thread(
             consulta.cerca, est, fecha, loc.latitude, loc.longitude,
             p["producto"], p["radio"], 5, p["solo_abiertas"],
+            penalizar_desvio=p["orden"] == "coste",
         )
     except fuente.FuenteError as exc:
         await aviso.edit_text(f"No he podido consultar los precios: {exc}")
@@ -306,6 +357,7 @@ def main() -> int:
     app.add_handler(CommandHandler("producto", cmd_producto))
     app.add_handler(CommandHandler("radio", cmd_radio))
     app.add_handler(CommandHandler("abiertas", cmd_abiertas))
+    app.add_handler(CommandHandler("orden", cmd_orden))
     app.add_handler(CommandHandler("ruta", cmd_ruta))
     app.add_handler(MessageHandler(filters.LOCATION, recibir_ubicacion))
     app.add_error_handler(on_error)

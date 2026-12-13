@@ -17,15 +17,18 @@ Verificado el 26/10/2026 contra el servicio real. Rarezas que obligan a esto:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from .horarios import Horario, ahora, parse as parse_horario
+from .horarios import TZ_PENINSULA, Horario, ahora, parse as parse_horario
+
+log = logging.getLogger(__name__)
 
 BASE = "https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes"
 UA = "gasolineras-bot/1.0 (uso personal; +https://github.com/tonguillo1/gasolineras)"
@@ -47,25 +50,67 @@ class FuenteError(RuntimeError):
     pass
 
 
+def _parsear(crudo: bytes) -> dict | list:
+    """La API devuelve BOM UTF-8; json.loads se atraganta sin utf-8-sig."""
+    return json.loads(crudo.decode("utf-8-sig"))
+
+
+def _util(datos: object) -> bool:
+    """Respuesta aprovechable: o un listado, o una consulta con ResultadoConsulta OK.
+
+    El servicio es un IIS que sirve paginas HTML cuando falla. Normalmente las
+    manda con 503, pero no hay garantia de que no llegue uno con 200, y una
+    respuesta que no pase por aqui NO debe sobrescribir la cache buena.
+    """
+    if isinstance(datos, list):
+        return bool(datos)
+    return isinstance(datos, dict) and datos.get("ResultadoConsulta") == "OK"
+
+
 def _fetch(path: str) -> dict | list:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     destino = CACHE_DIR / (urllib.parse.quote(path, safe="") + ".json")
-    fresca = destino.exists() and time.time() - destino.stat().st_mtime < CACHE_TTL
-    if not fresca:
+    if destino.exists() and time.time() - destino.stat().st_mtime < CACHE_TTL:
+        return _parsear(destino.read_bytes())
+
+    motivo: str | None = None
+    try:
         req = urllib.request.Request(BASE + path, headers={"User-Agent": UA})
-        try:
-            with urllib.request.urlopen(req, timeout=90) as r:
-                crudo = r.read()
-        except Exception as exc:
-            if destino.exists():
-                crudo = destino.read_bytes()  # mejor datos viejos que ningun dato
-            else:
-                raise FuenteError(f"no se pudo consultar {path}: {exc}") from exc
-        else:
-            destino.write_bytes(crudo)
+        with urllib.request.urlopen(req, timeout=90) as r:
+            crudo = r.read()
+        datos = _parsear(crudo)
+        if not _util(datos):
+            raise FuenteError("la fuente respondio algo que no son datos de precios")
+    except Exception as exc:
+        motivo = str(exc)
     else:
-        crudo = destino.read_bytes()
-    return json.loads(crudo.decode("utf-8-sig"))
+        # Solo se guarda lo que ya se ha validado: una pagina de error con
+        # status 200 dejaria el bot sin datos buenos hasta el proximo refresco.
+        destino.write_bytes(crudo)
+        return datos
+
+    if destino.exists():
+        log.warning("fuente no disponible (%s); sirvo la copia local de %s",
+                    motivo, _fecha_fichero(destino))
+        return _parsear(destino.read_bytes())
+    raise FuenteError(f"no se pudo consultar {path}: {motivo}")
+
+
+def _fecha_fichero(p: Path) -> str:
+    return datetime.fromtimestamp(p.stat().st_mtime, TZ_PENINSULA).strftime("%d/%m/%Y %H:%M")
+
+
+def edad(fecha_fuente: str) -> timedelta | None:
+    """Cuanto hace que el ministerio publico estos precios.
+
+    El campo viene como '26/10/2026 7:43:35', en hora peninsular y a veces sin
+    cero inicial. None si no se puede interpretar.
+    """
+    try:
+        publicado = datetime.strptime(fecha_fuente.strip(), "%d/%m/%Y %H:%M:%S")
+    except (ValueError, AttributeError):
+        return None
+    return ahora() - publicado.replace(tzinfo=TZ_PENINSULA)
 
 
 def _num(v: str | None) -> float | None:

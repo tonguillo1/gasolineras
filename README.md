@@ -30,11 +30,17 @@ Manda tu **ubicación** por Telegram y devuelve las más baratas alrededor.
 | `/producto goa` | `g95` `g98` `goa` `goa+` `glp` `gnc` `adblue` |
 | `/radio 15` | Radio de búsqueda en km |
 | `/abiertas` | Alternar si se descartan las cerradas |
+| `/orden precio` | Ordenar solo por precio, sin descontar el desvío |
 | `/ajustes` | Ver la configuración actual |
 
 El ranking por cercanía **descuenta lo que cuesta el desvío** (ida y vuelta a
-6,5 L/100 km), para no mandarte 12 km a ahorrar dos céntimos. En trayecto no se
-descuenta: el camino ya lo haces.
+6,5 L/100 km, repartido sobre un depósito de 50 L), para no mandarte 12 km a
+ahorrar dos céntimos. En trayecto no se descuenta: el camino ya lo haces.
+
+En la práctica eso significa que una estación a 8 km necesita ser unos **3
+céntimos/L más barata** que una a 1 km para adelantarla. Cuando la primera de la
+lista no es la del precio más bajo, el bot lo dice y recuerda `/orden precio`.
+Con `/orden precio` manda el precio y nada más.
 
 ## Instalación
 
@@ -94,13 +100,20 @@ el filtro. Por eso nunca se usa `datetime.now()` a secas, sino
 - **Sin histórico**: solo se ve la foto actual. Guardar los snapshots permitiría
   responder "¿está caro hoy?"; no está hecho.
 - Los precios son los que **declara cada estación** al ministerio. Un error de
-  declaración se propaga tal cual.
+  declaración se propaga tal cual. Tampoco recogen descuentos de cliente
+  (tarjeta de socio, Esclat/Bonpreu, Repsol Waylet...): el padrón lleva el PVP,
+  así que el cartel de la estación puede ser más bajo de lo que se ve aquí.
+- **El servicio del ministerio se cae con cierta frecuencia** (503 desde su
+  IIS). Cuando pasa, se sirve la última copia local y, si tiene más de 2 h, el
+  mensaje lo avisa en la primera línea. Una respuesta que no sea un JSON válido
+  con `ResultadoConsulta: OK` nunca sobrescribe la copia buena.
 
 ## Tests
 
 ```bash
 python3 tests/test_horarios.py
 python3 tests/test_geo.py
+python3 tests/test_fuente.py
 python3 tests/cobertura.py '~/.cache/gasolineras/*EstacionesTerrestres%2F.json'
 ```
 
