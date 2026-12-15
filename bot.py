@@ -388,8 +388,20 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     log.exception("fallo manejando una actualizacion", exc_info=ctx.error)
 
 
-def main() -> int:
+def configurar_logging() -> None:
+    """Formato comun y, sobre todo, httpx callado.
+
+    httpx registra la URL completa de cada peticion, y el token va DENTRO de la
+    ruta (/bot<token>/getUpdates): a nivel INFO el token acaba escrito en el log
+    cada pocos segundos, y de ahi lo lee cualquiera con acceso a `docker logs` o
+    al journal. A WARNING se siguen viendo los fallos de red, sin el token.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+def main() -> int:
+    configurar_logging()
     if not TOKEN:
         print("falta TELEGRAM_TOKEN en el entorno", file=sys.stderr)
         return 1
