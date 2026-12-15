@@ -53,6 +53,21 @@ systemctl enable --now gasolineras-bot
 journalctl -u gasolineras-bot -f
 ```
 
+## Actualizar
+
+```bash
+cd /opt/gasolineras
+git pull
+.venv/bin/pip install -r requirements.txt          # ojo: xlrd es necesario
+sudo -u gasolineras .venv/bin/python -m gasolineras.diagnostico
+systemctl restart gasolineras-bot
+```
+
+El diagnóstico antes de reiniciar dice si el contenedor llega a las fuentes y de
+cuándo son los datos. Si imprime `copia local` en vez de `descarga: OK`, el bot
+va a servir precios viejos y hay que resolver eso primero: casi siempre es que
+falta `xlrd` o que el contenedor no sale a `geoportalgasolineras.es`.
+
 ## Cosas a tener en cuenta
 
 - **No hace falta cron.** El bot se refresca solo cada 30 min en segundo plano,

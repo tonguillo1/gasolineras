@@ -45,6 +45,7 @@ log = logging.getLogger(__name__)
 
 XLS_URL = "https://geoportalgasolineras.es/resources/files/preciosEESS_es.xls"
 REST_BASE = "https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes"
+REST_PATH = "/EstacionesTerrestres/"  # la barra final es obligatoria o responde 404
 UA = "gasolineras-bot/1.1 (uso personal; +https://github.com/tonguillo1/gasolineras)"
 CACHE_DIR = Path(os.environ.get("GASOLINERAS_CACHE", Path.home() / ".cache" / "gasolineras"))
 CACHE_TTL = int(os.environ.get("GASOLINERAS_TTL", 1800))
@@ -127,35 +128,34 @@ def _construir(campos: dict[str, object], precios: dict[str, float]) -> Estacion
 
 # ------------------------------------------------------------ descarga
 
-def _con_cache(clave: str, url: str, valido) -> bytes:
-    """Descarga url, o devuelve la copia local si no se puede.
+def _descargar(url: str, valido) -> bytes:
+    """Pide url y devuelve el cuerpo solo si `valido` lo acepta.
 
-    Solo se guarda lo que `valido` acepta: una pagina de error servida con
-    status 200 dejaria el bot sin datos buenos hasta el proximo refresco.
+    Sin red de seguridad a proposito: quien decide si vale una copia local es
+    cargar(), que compara la de todas las fuentes. Antes esto caia a la copia
+    local a cualquier edad, y con el REST muerto desde primeros de mes el bot
+    servia precios de dos semanas como si fueran de hoy.
     """
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        crudo = r.read()
+    if not valido(crudo):
+        raise FuenteError(f"{urllib.parse.urlparse(url).netloc} no devolvio datos de precios")
+    return crudo
+
+
+def _leer_cache(clave: str) -> tuple[bytes, datetime] | None:
+    f = CACHE_DIR / clave
+    if not f.exists():
+        return None
+    return f.read_bytes(), datetime.fromtimestamp(f.stat().st_mtime, TZ_PENINSULA)
+
+
+def _guardar_cache(clave: str, crudo: bytes) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    destino = CACHE_DIR / clave
-    if destino.exists() and time.time() - destino.stat().st_mtime < CACHE_TTL:
-        return destino.read_bytes()
-
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            crudo = r.read()
-        if not valido(crudo):
-            raise FuenteError("la respuesta no son datos de precios")
-    except Exception as exc:
-        motivo = str(exc)
-    else:
-        destino.write_bytes(crudo)
-        return crudo
-
-    if destino.exists():
-        copia = datetime.fromtimestamp(destino.stat().st_mtime, TZ_PENINSULA)
-        log.warning("%s no disponible (%s); sirvo la copia local de %s",
-                    urllib.parse.urlparse(url).netloc, motivo, copia.strftime("%d/%m/%Y %H:%M"))
-        return destino.read_bytes()
-    raise FuenteError(f"no se pudo consultar {url}: {motivo}")
+    tmp = CACHE_DIR / (clave + ".tmp")
+    tmp.write_bytes(crudo)
+    tmp.replace(CACHE_DIR / clave)
 
 
 # ------------------------------------------------------- fuente 1: XLS
@@ -210,9 +210,11 @@ def estaciones_de_hoja(sh) -> tuple[list[Estacion], str]:
     return estaciones, fecha
 
 
-def _cargar_xls() -> tuple[list[Estacion], str]:
-    crudo = _con_cache("preciosEESS.xls", XLS_URL,
-                       lambda b: b.startswith(OLE2) and len(b) > 500_000)
+def _xls_util(crudo: bytes) -> bool:
+    return crudo.startswith(OLE2) and len(crudo) > 500_000
+
+
+def _parse_xls(crudo: bytes) -> tuple[list[Estacion], str]:
     return estaciones_de_hoja(_hoja_xls(crudo))
 
 
@@ -228,9 +230,7 @@ def _rest_util(crudo: bytes) -> bool:
     return isinstance(datos, dict) and datos.get("ResultadoConsulta") == "OK"
 
 
-def _cargar_rest() -> tuple[list[Estacion], str]:
-    path = "/EstacionesTerrestres/"
-    crudo = _con_cache(urllib.parse.quote(path, safe="") + ".json", REST_BASE + path, _rest_util)
+def _parse_rest(crudo: bytes) -> tuple[list[Estacion], str]:
     datos = json.loads(crudo.decode("utf-8-sig"))
     estaciones = []
     for reg in datos.get("ListaEESSPrecio", []):
@@ -249,21 +249,108 @@ def _cargar_rest() -> tuple[list[Estacion], str]:
 
 # ---------------------------------------------------------------- api
 
-def cargar() -> tuple[list[Estacion], str]:
-    """(estaciones de toda Espana, fecha que declara la fuente)."""
-    fallos = []
-    for nombre, backend in (("geoportal", _cargar_xls), ("sede REST", _cargar_rest)):
+@dataclass(frozen=True)
+class Fuente:
+    nombre: str
+    clave: str          # nombre del fichero de cache
+    url: str
+    valido: object      # callable(bytes) -> bool
+    parse: object       # callable(bytes) -> (estaciones, fecha)
+
+
+FUENTES = (
+    Fuente("geoportal", "preciosEESS.xls", XLS_URL, _xls_util, _parse_xls),
+    Fuente("sede REST", "estacionesTerrestres.json", REST_BASE + REST_PATH, _rest_util, _parse_rest),
+)
+
+
+@dataclass(frozen=True)
+class Padron:
+    estaciones: list[Estacion]
+    fecha: str                  # la que declara la fuente
+    origen: str                 # nombre de la fuente
+    de_cache: bool              # True si no se pudo descargar y se uso la copia local
+    copia_de: datetime | None   # cuando se guardo esa copia
+    incidencias: tuple[str, ...] = ()
+
+    @property
+    def edad(self) -> timedelta | None:
+        return edad(self.fecha)
+
+    def resumen(self) -> str:
+        partes = [f"{len(self.estaciones)} estaciones desde {self.origen}", f"fecha {self.fecha}"]
+        e = self.edad
+        if e is not None:
+            partes.append(f"publicados hace {e.total_seconds() / 3600:.1f} h")
+        if self.de_cache:
+            cuando = self.copia_de.strftime("%d/%m/%Y %H:%M") if self.copia_de else "?"
+            partes.append(f"COPIA LOCAL del {cuando}, no se pudo descargar")
+        return " | ".join(partes)
+
+
+def cargar_padron() -> Padron:
+    """El padron nacional, con de donde ha salido.
+
+    Tres fases, en este orden:
+      1. Copia local aun fresca (menos de CACHE_TTL), para no bajar 8 MB a cada
+         consulta.
+      2. Descarga en vivo, fuente por fuente.
+      3. Como ultimo recurso, la copia local MAS RECIENTE de cualquier fuente,
+         sea de cuando sea, marcada como tal.
+
+    La fase 3 va al final y no por fuente: antes, que el REST tuviera una copia
+    de hace dos semanas bastaba para servirla sin intentar siquiera la otra
+    fuente.
+    """
+    incidencias: list[str] = []
+
+    # 1. copia fresca
+    for f in FUENTES:
+        guardada = _leer_cache(f.clave)
+        if guardada and (ahora() - guardada[1]).total_seconds() < CACHE_TTL:
+            try:
+                estaciones, fecha = f.parse(guardada[0])
+            except Exception as exc:
+                incidencias.append(f"copia local de {f.nombre} ilegible: {exc}")
+            else:
+                if estaciones:
+                    return Padron(estaciones, fecha, f.nombre, False, guardada[1], tuple(incidencias))
+
+    # 2. descarga
+    for f in FUENTES:
         try:
-            estaciones, fecha = backend()
-        except FuenteError as exc:
-            log.warning("fuente %s no utilizable: %s", nombre, exc)
-            fallos.append(f"{nombre}: {exc}")
+            crudo = _descargar(f.url, f.valido)
+            estaciones, fecha = f.parse(crudo)
+        except Exception as exc:
+            log.warning("fuente %s no utilizable: %s", f.nombre, exc)
+            incidencias.append(f"{f.nombre}: {exc}")
             continue
         if estaciones:
-            log.info("padron desde %s: %d estaciones, fecha %s", nombre, len(estaciones), fecha)
-            return estaciones, fecha
-        fallos.append(f"{nombre}: sin estaciones utilizables")
-    raise FuenteError("ninguna fuente dio datos -> " + " | ".join(fallos))
+            _guardar_cache(f.clave, crudo)
+            log.info("padron desde %s: %d estaciones, fecha %s", f.nombre, len(estaciones), fecha)
+            return Padron(estaciones, fecha, f.nombre, False, None, tuple(incidencias))
+        incidencias.append(f"{f.nombre}: sin estaciones utilizables")
+
+    # 3. copia local, la mas reciente, a cualquier edad
+    candidatas = [(f, g) for f in FUENTES if (g := _leer_cache(f.clave))]
+    for f, (crudo, cuando) in sorted(candidatas, key=lambda t: t[1][1], reverse=True):
+        try:
+            estaciones, fecha = f.parse(crudo)
+        except Exception as exc:
+            incidencias.append(f"copia local de {f.nombre} ilegible: {exc}")
+            continue
+        if estaciones:
+            log.warning("ninguna fuente respondio; sirvo la copia local de %s (%s)",
+                        f.nombre, cuando.strftime("%d/%m/%Y %H:%M"))
+            return Padron(estaciones, fecha, f.nombre, True, cuando, tuple(incidencias))
+
+    raise FuenteError("ninguna fuente dio datos -> " + " | ".join(incidencias))
+
+
+def cargar() -> tuple[list[Estacion], str]:
+    """(estaciones de toda Espana, fecha que declara la fuente)."""
+    p = cargar_padron()
+    return p.estaciones, p.fecha
 
 
 def edad(fecha_fuente: str) -> timedelta | None:

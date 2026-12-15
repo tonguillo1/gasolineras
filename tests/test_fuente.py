@@ -1,5 +1,5 @@
 """Capa de datos: cache, antiguedad y orden del ranking."""
-import json, os, sys, pathlib, tempfile, unittest
+import json, os, sys, pathlib, tempfile, time, unittest
 from datetime import datetime, timedelta
 
 os.environ.setdefault("GASOLINERAS_CACHE", tempfile.mkdtemp())
@@ -34,52 +34,110 @@ class _Resp:
     def __exit__(self, *a): return False
 
 
-class TestCache(unittest.TestCase):
-    """Comprueban el respaldo REST: el XLS del geoportal se deja fallar a
-    proposito sirviendo algo que no empieza por la firma OLE2."""
+class TestPrioridadDeFuentes(unittest.TestCase):
+    """Lo que motivo esto: con el REST muerto y una copia suya de hace dos
+    semanas en disco, el bot la servia como si fueran los precios de hoy."""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         fuente.CACHE_DIR = self.tmp
-        self.original = urllib.request.urlopen
+        fuente.CACHE_TTL = 1800
+        self.original_urlopen = urllib.request.urlopen
+        self.original_fuentes = fuente.FUENTES
+        self.servido = {}
+        urllib.request.urlopen = self._responder
+        fuente.FUENTES = (self._fuente("principal", "a.bin", "https://a.test/a.bin"),
+                          self._fuente("respaldo", "b.bin", "https://b.test/b.bin"))
 
     def tearDown(self):
-        urllib.request.urlopen = self.original
+        urllib.request.urlopen = self.original_urlopen
+        fuente.FUENTES = self.original_fuentes
 
-    def _servir(self, cuerpo):
-        """Sirve `cuerpo` al REST y un fichero invalido al geoportal."""
-        def responder(req, *a, **k):
-            url = req.full_url if hasattr(req, "full_url") else str(req)
-            return _Resp(b"no soy un xls" if url.endswith(".xls") else cuerpo)
-        urllib.request.urlopen = responder
+    def _responder(self, req, *a, **k):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url not in self.servido:
+            raise OSError(f"503 simulado para {url}")
+        return _Resp(self.servido[url])
 
-    def test_una_pagina_de_error_con_http_200_no_machaca_la_cache(self):
-        """El IIS del ministerio sirve HTML cuando falla. Si llegara con 200, no
-        debe sobrescribir los ultimos datos buenos ni dejar el bot sin precios."""
-        self._servir(_respuesta([_registro("BUENA", 41.5, 2.0, "1,500")]))
-        est, _ = fuente.cargar()
-        self.assertEqual(len(est), 1)
+    @staticmethod
+    def _fuente(nombre, clave, url):
+        def parse(crudo):
+            d = json.loads(crudo.decode())
+            est = [fuente.Estacion(id=str(i), rotulo=d["rotulo"], direccion="x", municipio="x",
+                                   provincia="x", lat=41.5, lon=2.0,
+                                   horario=parse_horario("L-D: 24H"), precios={"g95": d["precio"]})
+                   for i in range(d["n"])]
+            return est, d["fecha"]
+        return fuente.Fuente(nombre, clave, url, lambda b: b.startswith(b"{"), parse)
 
-        fuente.CACHE_TTL = 0  # forzar que intente refrescar
-        self._servir(b"<!DOCTYPE HTML><HTML><TITLE>Service Unavailable</TITLE></HTML>")
-        est2, _ = fuente.cargar()
-        self.assertEqual([e.rotulo for e in est2], ["BUENA"])
-        guardado = list(self.tmp.glob("*.json"))[0].read_bytes()
-        self.assertIn(b"ResultadoConsulta", guardado)
+    @staticmethod
+    def _cuerpo(rotulo, fecha, n=2, precio=1.5):
+        return json.dumps({"rotulo": rotulo, "fecha": fecha, "n": n, "precio": precio}).encode()
 
-    def test_json_valido_pero_sin_resultado_ok_tampoco_se_cachea(self):
-        self._servir(_respuesta([_registro("BUENA", 41.5, 2.0, "1,500")]))
-        fuente.cargar()
-        fuente.CACHE_TTL = 0
-        self._servir(json.dumps({"ResultadoConsulta": "KO"}).encode())
-        est, _ = fuente.cargar()
-        self.assertEqual([e.rotulo for e in est], ["BUENA"])
+    def _poner_cache(self, clave, cuerpo, hace_horas):
+        f = self.tmp / clave
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(cuerpo)
+        viejo = time.time() - hace_horas * 3600
+        os.utime(f, (viejo, viejo))
 
-    def test_sin_cache_previa_el_fallo_se_propaga(self):
-        fuente.CACHE_TTL = 0
-        self._servir(b"<HTML>roto</HTML>")
-        with self.assertRaises(fuente.FuenteError):
-            fuente.cargar()
+    # --- fase 2: descarga
+
+    def test_usa_la_fuente_principal_cuando_responde(self):
+        self.servido["https://a.test/a.bin"] = self._cuerpo("PRINCIPAL", "15/12/2026 01:00")
+        p = fuente.cargar_padron()
+        self.assertEqual(p.origen, "principal")
+        self.assertFalse(p.de_cache)
+
+    def test_pasa_al_respaldo_si_la_principal_falla(self):
+        self.servido["https://b.test/b.bin"] = self._cuerpo("RESPALDO", "15/12/2026 01:00")
+        p = fuente.cargar_padron()
+        self.assertEqual(p.origen, "respaldo")
+        self.assertFalse(p.de_cache)
+        self.assertTrue(any("principal" in i for i in p.incidencias))
+
+    def test_una_copia_vieja_del_respaldo_no_impide_descargar_la_principal(self):
+        """El fallo que habia: la copia rancia ganaba antes de intentar nada."""
+        self._poner_cache("b.bin", self._cuerpo("VIEJO", "02/12/2026 00:00"), hace_horas=13 * 24)
+        self.servido["https://a.test/a.bin"] = self._cuerpo("PRINCIPAL", "15/12/2026 01:00")
+        p = fuente.cargar_padron()
+        self.assertEqual(p.origen, "principal")
+        self.assertEqual(p.estaciones[0].rotulo, "PRINCIPAL")
+        self.assertFalse(p.de_cache)
+
+    # --- fase 1: copia aun fresca
+
+    def test_una_copia_fresca_evita_volver_a_descargar(self):
+        self._poner_cache("a.bin", self._cuerpo("DE_CACHE", "15/12/2026 00:30"), hace_horas=0.1)
+        p = fuente.cargar_padron()  # no hay nada servido: si descargase, fallaria
+        self.assertEqual(p.estaciones[0].rotulo, "DE_CACHE")
+        self.assertFalse(p.de_cache)  # fresca no es lo mismo que de emergencia
+
+    # --- fase 3: ultimo recurso
+
+    def test_si_todo_falla_sirve_la_copia_mas_reciente_y_lo_marca(self):
+        self._poner_cache("a.bin", self._cuerpo("VIEJA_A", "01/12/2026 00:00"), hace_horas=20 * 24)
+        self._poner_cache("b.bin", self._cuerpo("MENOS_VIEJA_B", "02/12/2026 00:00"), hace_horas=13 * 24)
+        p = fuente.cargar_padron()
+        self.assertTrue(p.de_cache)
+        self.assertEqual(p.estaciones[0].rotulo, "MENOS_VIEJA_B")
+        self.assertIsNotNone(p.copia_de)
+        self.assertIn("COPIA LOCAL", p.resumen())
+
+    def test_sin_fuentes_ni_copias_falla_con_el_motivo(self):
+        with self.assertRaises(fuente.FuenteError) as cm:
+            fuente.cargar_padron()
+        self.assertIn("principal", str(cm.exception))
+        self.assertIn("respaldo", str(cm.exception))
+
+    # --- validacion
+
+    def test_una_respuesta_invalida_no_se_guarda_en_cache(self):
+        self.servido["https://a.test/a.bin"] = b"<html>Service Unavailable</html>"
+        self.servido["https://b.test/b.bin"] = self._cuerpo("RESPALDO", "15/12/2026 01:00")
+        p = fuente.cargar_padron()
+        self.assertEqual(p.origen, "respaldo")
+        self.assertFalse((self.tmp / "a.bin").exists())
 
 
 class TestEdad(unittest.TestCase):

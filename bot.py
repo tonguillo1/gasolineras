@@ -42,7 +42,7 @@ AVISAR_DESDE = timedelta(hours=2)
 
 # ------------------------------------------------------------------ datos
 
-_datos: tuple[list[fuente.Estacion], str] | None = None
+_padron: fuente.Padron | None = None
 _lock = asyncio.Lock()
 
 
@@ -52,23 +52,30 @@ async def _recargar() -> None:
     Son ~12 MB y unos 11.300 objetos: entre 5 y 20 s segun la linea. Va a un
     hilo porque urllib es bloqueante y congelaria el event loop del bot.
     """
-    global _datos
-    est, fecha = await asyncio.to_thread(fuente.cargar)
+    global _padron
+    p = await asyncio.to_thread(fuente.cargar_padron)
     async with _lock:
-        _datos = (est, fecha)
-    log.info("padron cargado: %d estaciones, fuente %s", len(est), fecha)
+        _padron = p
+    log.info("padron cargado: %s", p.resumen())
+    if p.de_cache:
+        log.warning("NINGUNA fuente respondio: se esta sirviendo una copia local")
+
+
+async def padron() -> fuente.Padron:
+    """Padron en memoria. No bloquea salvo que el precalentado haya fallado."""
+    async with _lock:
+        if _padron is not None:
+            return _padron
+    await _recargar()
+    async with _lock:
+        if _padron is None:
+            raise fuente.FuenteError("no hay datos de precios disponibles")
+        return _padron
 
 
 async def datos() -> tuple[list[fuente.Estacion], str]:
-    """Padron en memoria. No bloquea salvo que el precalentado haya fallado."""
-    async with _lock:
-        if _datos is not None:
-            return _datos
-    await _recargar()
-    async with _lock:
-        if _datos is None:
-            raise fuente.FuenteError("no hay datos de precios disponibles")
-        return _datos
+    p = await padron()
+    return p.estaciones, p.fecha
 
 
 async def _refrescador() -> None:
@@ -143,6 +150,18 @@ def _linea(inf: consulta.Informe, r: consulta.Resultado, trayecto: bool) -> str:
     )
 
 
+def _aviso_copia_local(p: fuente.Padron) -> str:
+    """Cuando ninguna fuente responde, decirlo sin rodeos: son precios viejos."""
+    if not p.de_cache:
+        return ""
+    cuando = p.copia_de.strftime("%d/%m/%Y %H:%M") if p.copia_de else "fecha desconocida"
+    return (
+        f"🛑 <b>No consigo datos nuevos.</b> Ninguna fuente del ministerio responde, "
+        f"asi que esto es una copia guardada el {cuando}. Revisa el servicio "
+        f"(<code>/diag</code>).\n\n"
+    )
+
+
 def _aviso_antiguedad(fecha_fuente: str) -> str:
     """Advierte en grande cuando los precios no son de ahora.
 
@@ -173,8 +192,9 @@ def _cabecera(inf: consulta.Informe, titulo: str) -> str:
     )
 
 
-def _responder(inf: consulta.Informe, titulo: str, trayecto: bool = False) -> str:
-    partes = [_cabecera(inf, titulo)]
+def _responder(inf: consulta.Informe, titulo: str, trayecto: bool = False,
+               p: fuente.Padron | None = None) -> str:
+    partes = [(_aviso_copia_local(p) if p else "") + _cabecera(inf, titulo)]
     partes += [_linea(inf, r, trayecto) for r in inf.resultados]
     if any(r.abierta is None for r in inf.resultados):
         partes.append("⚪ = la estacion declara un horario incompleto al ministerio; no puedo confirmar que este abierta.")
@@ -197,6 +217,7 @@ AYUDA = """<b>Gasolineras baratas</b>
 /radio 15 — radio de busqueda en km
 /abiertas — alternar si descarto las cerradas
 /orden precio — ordenar solo por precio, sin descontar el desvio
+/diag — de donde salen los datos y de cuando son
 /ajustes — ver como lo tienes
 
 El ranking de cercania descuenta lo que cuesta el desvio (ida y vuelta a {consumo} L/100 km), asi que no te manda 12 km por dos centimos. En trayecto no se descuenta: el camino ya lo haces.
@@ -281,6 +302,31 @@ async def cmd_orden(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """De donde salen los datos y de cuando son. Para mirarlo sin entrar al servidor."""
+    if not autorizado(update):
+        return
+    try:
+        pad = await padron()
+    except fuente.FuenteError as exc:
+        await update.message.reply_text(f"🛑 Sin datos de precios: {exc}")
+        return
+    lineas = [f"<b>Origen:</b> {html.escape(pad.origen, quote=False)}",
+              f"<b>Publicados:</b> {html.escape(pad.fecha, quote=False)}"]
+    e = pad.edad
+    if e is not None:
+        lineas.append(f"<b>Antiguedad:</b> {e.total_seconds() / 3600:.1f} h")
+    lineas.append(f"<b>Estaciones:</b> {len(pad.estaciones)}")
+    if pad.de_cache:
+        cuando = pad.copia_de.strftime("%d/%m/%Y %H:%M") if pad.copia_de else "?"
+        lineas.append(f"🛑 <b>Copia local</b> del {cuando}: ninguna fuente respondio.")
+    else:
+        lineas.append("🟢 Descargado de la fuente.")
+    for i in pad.incidencias:
+        lineas.append(f"⚠️ {html.escape(str(i), quote=False)}")
+    await update.message.reply_text("\n".join(lineas), parse_mode=ParseMode.HTML)
+
+
 async def recibir_ubicacion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
         return
@@ -288,7 +334,8 @@ async def recibir_ubicacion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
     p = _prefs(update.effective_user.id)
     aviso = await update.message.reply_text("Mirando precios…")
     try:
-        est, fecha = await datos()
+        pad = await padron()
+        est, fecha = pad.estaciones, pad.fecha
         inf = await asyncio.to_thread(
             consulta.cerca, est, fecha, loc.latitude, loc.longitude,
             p["producto"], p["radio"], 5, p["solo_abiertas"],
@@ -298,7 +345,7 @@ async def recibir_ubicacion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
         await aviso.edit_text(f"No he podido consultar los precios: {exc}")
         return
     await aviso.edit_text(
-        _responder(inf, f"Mas baratas en {p['radio']:.0f} km"),
+        _responder(inf, f"Mas baratas en {p['radio']:.0f} km", p=pad),
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -322,7 +369,8 @@ async def cmd_ruta(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         origen = await asyncio.to_thread(geo.geocodificar, partes[0])
         destino = await asyncio.to_thread(geo.geocodificar, partes[1])
         pts, km = await asyncio.to_thread(geo.ruta, origen, destino)
-        est, fecha = await datos()
+        pad = await padron()
+        est, fecha = pad.estaciones, pad.fecha
         inf = await asyncio.to_thread(
             consulta.trayecto, est, fecha, pts, p["producto"], 3.0, 8, p["solo_abiertas"],
         )
@@ -330,7 +378,7 @@ async def cmd_ruta(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await aviso.edit_text(str(exc))
         return
     await aviso.edit_text(
-        _responder(inf, f"{partes[0].title()} → {partes[1].title()} · {km:.0f} km", trayecto=True),
+        _responder(inf, f"{partes[0].title()} → {partes[1].title()} · {km:.0f} km", trayecto=True, p=pad),
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -358,6 +406,7 @@ def main() -> int:
     app.add_handler(CommandHandler("radio", cmd_radio))
     app.add_handler(CommandHandler("abiertas", cmd_abiertas))
     app.add_handler(CommandHandler("orden", cmd_orden))
+    app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler("ruta", cmd_ruta))
     app.add_handler(MessageHandler(filters.LOCATION, recibir_ubicacion))
     app.add_error_handler(on_error)

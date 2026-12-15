@@ -31,6 +31,29 @@ Los visores de prensa que circulan (Datadista y compañía) pintan este mismo
 padrón, pero **no sirven como fuente**: preprocesan en su backend y publican un
 fichero propio que responde 403 si lo pides desde fuera.
 
+### Cómo se elige de dónde salen los datos
+
+En tres fases, y en este orden:
+
+1. **Copia local aún fresca** (menos de 30 min), para no bajar 8 MB en cada consulta.
+2. **Descarga en vivo**, fuente por fuente.
+3. **Último recurso**: la copia local *más reciente de cualquier fuente*, sea de
+   cuándo sea, y el bot lo dice en el mensaje con un 🛑.
+
+La fase 3 va al final, y no fuente por fuente, por un fallo concreto: cuando el
+REST murió, su copia local de dos semanas antes bastaba para servirse **sin
+intentar siquiera** la otra fuente, y el bot daba precios viejos como si fueran
+de hoy.
+
+Para ver qué está pasando, `/diag` en Telegram o, en el servidor:
+
+```bash
+python3 -m gasolineras.diagnostico
+```
+
+Dice, fuente por fuente, si se puede descargar, qué edad tienen los datos y qué
+copia local hay guardada. Sale con código 1 si se está sirviendo una copia.
+
 ## Uso
 
 Manda tu **ubicación** por Telegram y devuelve las más baratas alrededor.
@@ -43,6 +66,7 @@ Manda tu **ubicación** por Telegram y devuelve las más baratas alrededor.
 | `/radio 15` | Radio de búsqueda en km |
 | `/abiertas` | Alternar si se descartan las cerradas |
 | `/orden precio` | Ordenar solo por precio, sin descontar el desvío |
+| `/diag` | De dónde salen los datos y de cuándo son |
 | `/ajustes` | Ver la configuración actual |
 
 El ranking por cercanía **descuenta lo que cuesta el desvío** (ida y vuelta a
