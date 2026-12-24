@@ -1,0 +1,9 @@
+.git
+.gitignore
+.env
+.env.example
+deploy/
+tests/
+README.md
+__pycache__/
+*.pyc

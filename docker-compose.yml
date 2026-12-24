@@ -1,0 +1,19 @@
+services:
+  gasolineras-bot:
+    build: .
+    image: gasolineras-bot:latest
+    container_name: gasolineras-bot
+    restart: unless-stopped
+    # Token e IDs permitidos: fuera del repo y fuera de la imagen (chmod 600)
+    env_file: /etc/gasolineras.env
+    environment:
+      GASOLINERAS_CACHE: /var/lib/gasolineras
+    # Caché del padron nacional, para no bajarlo en cada arranque
+    volumes:
+      - gasolineras-cache:/var/lib/gasolineras
+    # Equivale al MemoryMax=400M de la unidad systemd del repo
+    mem_limit: 400m
+    # Sin "ports": el bot usa long polling (sale hacia Telegram), no recibe conexiones.
+
+volumes:
+  gasolineras-cache:
