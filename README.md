@@ -99,7 +99,9 @@ sirviendo una copia o no tiene datos.
 
 ## Uso
 
-Manda tu **ubicación** por Telegram y devuelve las más baratas alrededor.
+Manda tu **ubicación** por Telegram y devuelve las más baratas alrededor. Con
+ubicación en tiempo real contesta una vez, al compartirla; las actualizaciones
+posteriores (Telegram las manda como mensajes editados) se ignoran.
 
 | Comando | Qué hace |
 |---|---|
@@ -196,6 +198,11 @@ el filtro. Por eso nunca se usa `datetime.now()` a secas, sino
   validación de su formato nunca sobrescribe la copia buena.
 
 ## Tests
+
+`test_extremo.py` levanta el bot real (`bot.construir`) contra una API de
+Telegram falsa local (`tests/falso_telegram.py`), que valida el HTML como
+Telegram, y le manda ubicaciones, ubicaciones en tiempo real, comandos editados
+y usuarios no autorizados. No necesita red ni token.
 
 ```bash
 for t in tests/test_*.py; do python3 "$t" || break; done

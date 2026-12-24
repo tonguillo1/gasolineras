@@ -21,6 +21,7 @@ from datetime import timedelta
 
 from telegram import Update
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from gasolineras import consulta, francia, fuente, geo
@@ -65,63 +66,87 @@ DIAS_PRECIO_VIEJO = 4
 
 _padrones: dict[str, fuente.Padron] = {}
 _todas: list[fuente.Estacion] = []
-_carga = asyncio.Lock()   # una sola descarga a la vez, aunque lleguen 5 consultas
+_carga = asyncio.Lock()   # una sola ronda de descargas a la vez
+_primera_ronda: asyncio.Event | None = None   # se crea dentro del event loop
+ESPERA_PRIMERA_CARGA = 90  # s que una consulta espera a que haya algun pais
+
+
+def _evento() -> asyncio.Event:
+    """Se activa al acabar la primera ronda de TODOS los paises.
+
+    No al llegar el primero: Francia baja en 2 s y Espana en 5-10, y una
+    consulta en Rubi atendida con solo Francia cargada respondia "no hay
+    ninguna estacion" (visto en la prueba de extremo a extremo)."""
+    global _primera_ronda
+    if _primera_ronda is None:
+        _primera_ronda = asyncio.Event()
+    return _primera_ronda
+
+
+async def _cargar_pais(pais: str) -> None:
+    """Carga un pais en un hilo y lo publica en cuanto esta, sin esperar a los demas."""
+    global _padrones, _todas
+    try:
+        p = await asyncio.to_thread(CARGADORES[pais])
+    except Exception as exc:
+        log.error("%s: sin datos (%s); conservo los anteriores si los hay", pais, exc)
+        return
+    # Se sustituye el diccionario entero: una consulta en curso sigue con el viejo.
+    nuevos = {**_padrones, pais: p}
+    _padrones = nuevos
+    _todas = [e for q in nuevos.values() for e in q.estaciones]
+    log.info("%s: %s", pais, p.resumen())
+    if p.de_cache:
+        log.warning("%s: NINGUNA fuente respondio, se sirve una copia local", pais)
 
 
 async def _recargar() -> None:
-    """Descarga y parsea los padrones en un hilo aparte, pais por pais.
+    """Descarga los padrones de todos los paises EN PARALELO.
 
-    Son varios MB por pais y decenas de miles de objetos: entre 5 y 20 s segun
-    la linea. Va a un hilo porque urllib es bloqueante y congelaria el bot. Si
-    un pais falla se conserva lo que hubiera de el; no arrastra a los demas.
+    En paralelo y publicando cada uno al terminar: si las fuentes de un pais
+    tardan (cortafuegos que descarta paquetes = timeouts largos), el otro ya
+    esta disponible. Antes se cargaban en serie y el bot no atendia a nadie
+    hasta acabar.
     """
-    global _padrones, _todas
     async with _carga:
-        nuevos = dict(_padrones)
-        for pais in PAISES:
-            try:
-                p = await asyncio.to_thread(CARGADORES[pais])
-            except Exception as exc:
-                log.error("%s: sin datos (%s); conservo los anteriores si los hay", pais, exc)
-                continue
-            nuevos[pais] = p
-            log.info("%s: %s", pais, p.resumen())
-            if p.de_cache:
-                log.warning("%s: NINGUNA fuente respondio, se sirve una copia local", pais)
-        # Se sustituye de golpe: una consulta en curso sigue con la lista vieja.
-        _padrones = nuevos
-        _todas = [e for p in nuevos.values() for e in p.estaciones]
+        try:
+            await asyncio.gather(*(_cargar_pais(c) for c in PAISES))
+        finally:
+            _evento().set()
 
 
 async def padrones() -> dict[str, fuente.Padron]:
-    """Padrones en memoria. Solo bloquea si el precalentado fallo."""
+    """Padrones en memoria. Si la primera carga no ha acabado, la espera (con tope)."""
+    if not _evento().is_set():
+        if not _carga.locked():
+            asyncio.create_task(_recargar())
+        try:
+            await asyncio.wait_for(_evento().wait(), ESPERA_PRIMERA_CARGA)
+        except asyncio.TimeoutError:
+            pass
     if not _padrones:
-        if _carga.locked():
-            async with _carga:   # otra consulta ya esta descargando: esperarla
-                pass
-        else:
-            await _recargar()
-    if not _padrones:
-        raise fuente.FuenteError("no hay datos de precios disponibles")
+        raise fuente.FuenteError("todavia no tengo precios: las fuentes no responden. Prueba /diag en un rato")
     return _padrones
 
 
 async def _refrescador() -> None:
-    """Relee las fuentes cada MEM_TTL sin que ninguna consulta espere por ello."""
+    """Carga al arrancar y relee cada MEM_TTL sin que ninguna consulta espere."""
     while True:
-        await asyncio.sleep(MEM_TTL)
         try:
             await _recargar()
         except Exception:
-            log.exception("fallo el refresco periodico; sigo con los datos anteriores")
+            log.exception("fallo la carga de precios; sigo con los datos anteriores")
+        await asyncio.sleep(MEM_TTL)
 
 
 async def post_init(app: Application) -> None:
-    """Precalienta el padron antes de atender a nadie y arranca el refresco."""
-    try:
-        await _recargar()
-    except Exception:
-        log.exception("no se pudo precargar el padron; se intentara en la primera consulta")
+    """Arranca la carga en segundo plano y NO la espera.
+
+    Antes se esperaba aqui a tener los precios, y hasta entonces el bot no
+    recogia mensajes: con un pais inalcanzable eso eran minutos de silencio.
+    Ahora atiende desde el primer segundo y quien pregunte antes de que haya
+    datos espera a la primera carga (con aviso).
+    """
     app.bot_data["refrescador"] = asyncio.create_task(_refrescador())
 
 
@@ -154,7 +179,19 @@ def _guardar_pref(uid: int, clave: str, valor) -> None:
 
 
 def autorizado(update: Update) -> bool:
-    return not PERMITIDOS or (update.effective_user and update.effective_user.id in PERMITIDOS)
+    return not PERMITIDOS or bool(update.effective_user and update.effective_user.id in PERMITIDOS)
+
+
+async def _rechazar(update: Update) -> None:
+    """Antes se ignoraba en silencio: con una errata en el id el dueno del bot
+    no recibia respuesta y no habia nada en el log que lo explicara."""
+    u = update.effective_user
+    log.warning("mensaje de un usuario no autorizado: id=%s", u.id if u else "?")
+    if update.effective_message and u:
+        await update.effective_message.reply_text(
+            f"No estas autorizado a usar este bot. Tu id de Telegram es {u.id}; "
+            f"si eres el dueno, anadelo a GASOLINERAS_ALLOWED_IDS y reinicia."
+        )
 
 
 # ---------------------------------------------------------------- formato
@@ -184,7 +221,7 @@ def _linea(inf: consulta.Informe, r: consulta.Resultado, trayecto: bool) -> str:
     return (
         f"{r.icono} <b>{r.precio:.3f} €/L</b> — {rotulo}\n"
         f"   {sitio}{extra}{viejo}\n"
-        f"   <a href=\"{e.maps_url}\">{donde}</a>\n"
+        f"   <a href=\"{html.escape(e.maps_url, quote=True)}\">{donde}</a>\n"
         f"   <i>{horario}</i>"
     )
 
@@ -219,6 +256,11 @@ def _cabecera(inf: consulta.Informe, titulo: str, pads: dict[str, fuente.Padron]
     # Rubi no tiene por que avisar de que los datos de Francia son viejos.
     relevantes = sorted(inf.paises) or sorted(pads)
     avisos = [a for c in relevantes if c in pads and (a := _aviso(c, pads[c]))]
+    # Un pais sin cargar puede ser justo el de la consulta: que no parezca
+    # que alli no hay gasolineras.
+    avisos += [f"🛑 <b>{NOMBRE_PAIS.get(c, c)}: todavia sin datos.</b> Sus fuentes no han "
+               f"respondido; estos resultados no la incluyen (<code>/diag</code>)."
+               for c in PAISES if c not in pads]
     pie = " · ".join(
         f"{BANDERA.get(c, c)} {html.escape(pads[c].fecha, quote=False)}" if len(relevantes) > 1
         else html.escape(pads[c].fecha, quote=False)
@@ -251,6 +293,21 @@ def _responder(inf: consulta.Informe, titulo: str, pads: dict[str, fuente.Padron
     return "\n\n".join(partes)
 
 
+async def _mostrar(aviso, texto: str) -> None:
+    """Sustituye el "Mirando precios…" por la respuesta.
+
+    Si Telegram rechaza el HTML (un caracter raro en una direccion, por
+    ejemplo), se manda en texto plano en vez de dejar el mensaje de espera
+    colgado para siempre.
+    """
+    try:
+        await aviso.edit_text(texto, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    except BadRequest as exc:
+        log.error("Telegram rechazo la respuesta en HTML (%s); la mando en texto plano", exc)
+        plano = html.unescape(re.sub(r"<[^>]+>", "", texto))
+        await aviso.edit_text(plano[:4096], disable_web_page_preview=True)
+
+
 # --------------------------------------------------------------- comandos
 
 FUENTES_TXT = ", ".join(
@@ -277,8 +334,8 @@ Datos oficiales: {fuentes}. El bot los relee cada 30 min; cada fuente publica a 
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
-        return
-    await update.message.reply_text(
+        return await _rechazar(update)
+    await update.effective_message.reply_text(
         AYUDA.format(prods=", ".join(fuente.PRODUCTOS), consumo=consulta.CONSUMO_L_100KM,
                      fuentes=FUENTES_TXT),
         parse_mode=ParseMode.HTML,
@@ -287,9 +344,9 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_ajustes(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
-        return
+        return await _rechazar(update)
     p = _prefs(update.effective_user.id)
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         f"Producto: {fuente.PRODUCTOS[p['producto']][1]} ({p['producto']})\n"
         f"Radio: {p['radio']:.0f} km\n"
         f"Descartar cerradas: {'si' if p['solo_abiertas'] else 'no'}\n"
@@ -300,54 +357,54 @@ async def cmd_ajustes(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_producto(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
-        return
+        return await _rechazar(update)
     arg = (ctx.args[0].lower() if ctx.args else "")
     if arg not in fuente.PRODUCTOS:
-        await update.message.reply_text("Uso: /producto " + " | ".join(fuente.PRODUCTOS))
+        await update.effective_message.reply_text("Uso: /producto " + " | ".join(fuente.PRODUCTOS))
         return
     _guardar_pref(update.effective_user.id, "producto", arg)
-    await update.message.reply_text(f"Vale, busco {fuente.PRODUCTOS[arg][1]}.")
+    await update.effective_message.reply_text(f"Vale, busco {fuente.PRODUCTOS[arg][1]}.")
 
 
 async def cmd_radio(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
-        return
+        return await _rechazar(update)
     try:
         km = float(ctx.args[0].replace(",", "."))
         if not 0.5 <= km <= 100:
             raise ValueError
     except (IndexError, ValueError):
-        await update.message.reply_text("Uso: /radio 15   (entre 0,5 y 100 km)")
+        await update.effective_message.reply_text("Uso: /radio 15   (entre 0,5 y 100 km)")
         return
     _guardar_pref(update.effective_user.id, "radio", km)
-    await update.message.reply_text(f"Radio de busqueda: {km:.0f} km.")
+    await update.effective_message.reply_text(f"Radio de busqueda: {km:.0f} km.")
 
 
 async def cmd_abiertas(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
-        return
+        return await _rechazar(update)
     uid = update.effective_user.id
     nuevo = not _prefs(uid)["solo_abiertas"]
     _guardar_pref(uid, "solo_abiertas", nuevo)
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Descarto las que estan cerradas ahora." if nuevo else "Te enseno tambien las cerradas."
     )
 
 
 async def cmd_orden(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
-        return
+        return await _rechazar(update)
     arg = (ctx.args[0].lower() if ctx.args else "")
     if arg not in ("precio", "coste"):
         p = _prefs(update.effective_user.id)
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             f"Ahora mismo: {p['orden']}.\n"
             "/orden precio — las mas baratas, me da igual lo lejos que esten\n"
             "/orden coste — descuenta lo que cuesta el desvio (por defecto)"
         )
         return
     _guardar_pref(update.effective_user.id, "orden", arg)
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Ordeno solo por precio." if arg == "precio"
         else "Ordeno descontando el coste del desvio."
     )
@@ -356,11 +413,11 @@ async def cmd_orden(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """De donde salen los datos y de cuando son. Para mirarlo sin entrar al servidor."""
     if not autorizado(update):
-        return
+        return await _rechazar(update)
     try:
         pads = await padrones()
     except fuente.FuenteError as exc:
-        await update.message.reply_text(f"🛑 Sin datos de precios: {exc}")
+        await update.effective_message.reply_text(f"🛑 Sin datos de precios: {exc}")
         return
     bloques = []
     for c in PAISES:
@@ -382,15 +439,19 @@ async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             lineas.append("🟢 Descargado de la fuente.")
         lineas += [f"⚠️ {html.escape(str(i), quote=False)}" for i in pad.incidencias]
         bloques.append("\n".join(lineas))
-    await update.message.reply_text("\n\n".join(bloques), parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text("\n\n".join(bloques), parse_mode=ParseMode.HTML)
 
 
 async def recibir_ubicacion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
+        return await _rechazar(update)
+    msg = update.effective_message
+    if msg is None or msg.location is None:
         return
-    loc = update.message.location
+    loc = msg.location
     p = _prefs(update.effective_user.id)
-    aviso = await update.message.reply_text("Mirando precios…")
+    aviso = await msg.reply_text("Mirando precios…" if _padrones else
+                                 "Mirando precios… (acabo de arrancar y estoy descargandolos, puede tardar un poco)")
     try:
         pads = await padrones()
         inf = await asyncio.to_thread(
@@ -406,11 +467,7 @@ async def recibir_ubicacion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
         log.exception("fallo en la consulta por ubicacion")
         await aviso.edit_text("Algo ha fallado consultando los precios. Esta en el log del bot.")
         return
-    await aviso.edit_text(
-        _responder(inf, f"Mas baratas en {p['radio']:.0f} km", pads),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
+    await _mostrar(aviso, _responder(inf, f"Mas baratas en {p['radio']:.0f} km", pads))
 
 
 _SEPARADOR = re.compile(r"\s+(?:a|hasta|->|–>|→|-)\s+|\s*;\s*", re.IGNORECASE)
@@ -418,15 +475,15 @@ _SEPARADOR = re.compile(r"\s+(?:a|hasta|->|–>|→|-)\s+|\s*;\s*", re.IGNORECAS
 
 async def cmd_ruta(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
-        return
+        return await _rechazar(update)
     texto = " ".join(ctx.args).strip()
     partes = [x.strip() for x in _SEPARADOR.split(texto, maxsplit=1) if x.strip()]
     if len(partes) != 2:
-        await update.message.reply_text("Uso: /ruta Barcelona a Lleida")
+        await update.effective_message.reply_text("Uso: /ruta Barcelona a Lleida")
         return
 
     p = _prefs(update.effective_user.id)
-    aviso = await update.message.reply_text(f"Calculando la ruta {partes[0]} → {partes[1]}…")
+    aviso = await update.effective_message.reply_text(f"Calculando la ruta {partes[0]} → {partes[1]}…")
     try:
         origen = await asyncio.to_thread(geo.geocodificar, partes[0])
         destino = await asyncio.to_thread(geo.geocodificar, partes[1])
@@ -443,11 +500,8 @@ async def cmd_ruta(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await aviso.edit_text("Algo ha fallado calculando la ruta. Esta en el log del bot.")
         return
     # El titulo lo escribe el usuario: _cabecera lo escapa antes de meterlo en HTML.
-    await aviso.edit_text(
-        _responder(inf, f"{partes[0].title()} → {partes[1].title()} · {km:.0f} km", pads, trayecto=True),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
+    await _mostrar(aviso, _responder(inf, f"{partes[0].title()} → {partes[1].title()} · {km:.0f} km",
+                                     pads, trayecto=True))
 
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -466,18 +520,12 @@ def configurar_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
-def main() -> int:
-    configurar_logging()
-    if not TOKEN:
-        print("falta TELEGRAM_TOKEN en el entorno", file=sys.stderr)
-        return 1
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
+def construir(token: str, base_url: str | None = None) -> Application:
+    """La aplicacion con todos sus manejadores. base_url solo para pruebas."""
+    b = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown)
+    if base_url:
+        b = b.base_url(base_url)
+    app = b.build()
     app.add_handler(CommandHandler(["start", "ayuda", "help"], cmd_start))
     app.add_handler(CommandHandler("ajustes", cmd_ajustes))
     app.add_handler(CommandHandler("producto", cmd_producto))
@@ -486,8 +534,20 @@ def main() -> int:
     app.add_handler(CommandHandler("orden", cmd_orden))
     app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler("ruta", cmd_ruta))
-    app.add_handler(MessageHandler(filters.LOCATION, recibir_ubicacion))
+    # Solo mensajes nuevos: la ubicacion en tiempo real llega despues como
+    # mensajes EDITADOS cada pocos segundos; contestar a cada uno seria spam,
+    # y ademas en ellos update.message es None (antes reventaba ahi).
+    app.add_handler(MessageHandler(filters.LOCATION & filters.UpdateType.MESSAGE, recibir_ubicacion))
     app.add_error_handler(on_error)
+    return app
+
+
+def main() -> int:
+    configurar_logging()
+    if not TOKEN:
+        print("falta TELEGRAM_TOKEN en el entorno", file=sys.stderr)
+        return 1
+    app = construir(TOKEN)
     if PERMITIDOS:
         log.info("acceso limitado a %d usuario(s)", len(PERMITIDOS))
     else:

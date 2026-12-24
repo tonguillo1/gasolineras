@@ -8,8 +8,12 @@ no cuadra.
 """
 from __future__ import annotations
 
+import json
+import os
 import sys
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from . import francia, fuente
 from .horarios import ahora
@@ -26,7 +30,8 @@ def main() -> int:
         print("xlrd:            NO INSTALADO  <-- sin esto no se puede leer el fichero del geoportal")
     print()
 
-    codigo = 0
+    codigo = 0 if _telegram() else 1
+    print()
     for pais, fuentes, cargar in (("ESPANA", fuente.FUENTES, fuente.cargar_padron),
                                   ("FRANCIA", francia.FUENTES, francia.cargar_padron)):
         print(f"=============== {pais}")
@@ -47,6 +52,37 @@ def main() -> int:
             codigo = 1
         print()
     return codigo
+
+
+def _telegram() -> bool:
+    """Si el bot puede hablar con Telegram. Nunca imprime el token ni la URL,
+    que lo lleva dentro."""
+    token = os.environ.get("TELEGRAM_TOKEN", "")
+    print("--- Telegram  (api.telegram.org)")
+    if not token:
+        print("    token:        no esta en el entorno; solo compruebo que se llega a Telegram")
+        try:
+            # Ruta de la API sin token: responde 404 en el mismo host, sin redirigir.
+            urllib.request.urlopen("https://api.telegram.org/bot/getMe", timeout=15).close()
+        except urllib.error.HTTPError:
+            pass  # responde, aunque sea con error: hay salida
+        except Exception as exc:
+            print(f"    conexion:     FALLA -> {type(exc).__name__}: {getattr(exc, 'reason', exc)}")
+            return False
+        print("    conexion:     OK")
+        return True
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getMe", timeout=15) as r:
+            yo = json.loads(r.read())["result"]
+    except urllib.error.HTTPError as exc:
+        motivo = "token rechazado: revocado o mal copiado" if exc.code in (401, 404) else f"HTTP {exc.code}"
+        print(f"    token:        FALLA -> {motivo}")
+        return False
+    except Exception as exc:
+        print(f"    conexion:     FALLA -> {type(exc).__name__}: {getattr(exc, 'reason', '')}")
+        return False
+    print(f"    token:        OK, el bot es @{yo.get('username')}")
+    return True
 
 
 def _probar(f: fuente.Fuente) -> None:

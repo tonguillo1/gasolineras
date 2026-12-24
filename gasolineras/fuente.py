@@ -142,6 +142,10 @@ def _construir(campos: dict[str, object], precios: dict[str, float]) -> Estacion
 # en 3 de 6 peticiones seguidas, con 200 entre medias. Sin reintentar, la mitad
 # de los refrescos acababan en la copia local.
 ESPERAS_REINTENTO: tuple[float, ...] = (2.0, 5.0)
+# Segundos sin recibir nada (al conectar o entre bloques) antes de abandonar.
+# Con un cortafuegos que descarta paquetes, 120 s x 3 intentos x 2 fuentes eran
+# 12 minutos por pais. Las descargas sanas tardan 1-5 s.
+TIMEOUT = 30
 
 
 def _descargar(url: str, valido) -> bytes:
@@ -158,7 +162,7 @@ def _descargar(url: str, valido) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
     for intento, espera in enumerate((*ESPERAS_REINTENTO, None)):
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
                 crudo = r.read()
                 cabeceras = getattr(r, "headers", None) or {}
                 if (cabeceras.get("Content-Encoding") or "").lower() == "gzip":

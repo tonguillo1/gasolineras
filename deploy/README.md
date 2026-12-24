@@ -59,9 +59,16 @@ journalctl -u gasolineras-bot -f
 cd /opt/gasolineras
 git pull
 .venv/bin/pip install -r requirements.txt          # ojo: xlrd es necesario
-sudo -u gasolineras .venv/bin/python -m gasolineras.diagnostico
+systemd-run --pty --wait --collect --uid=gasolineras \
+  -p EnvironmentFile=/etc/gasolineras.env -p WorkingDirectory=/opt/gasolineras \
+  -E GASOLINERAS_CACHE=/var/lib/gasolineras \
+  /opt/gasolineras/.venv/bin/python -m gasolineras.diagnostico
 systemctl restart gasolineras-bot
 ```
+
+El `systemd-run` ejecuta el diagnóstico **igual que el servicio**: mismo usuario,
+mismo entorno y por tanto con el token, que así se comprueba sin que pase por la
+línea de comandos ni por la pantalla (el diagnóstico nunca lo imprime).
 
 El diagnóstico antes de reiniciar dice si el contenedor llega a las fuentes y de
 cuándo son los datos. Si imprime `copia local` en vez de `descarga: OK`, el bot
@@ -69,6 +76,24 @@ va a servir precios viejos y hay que resolver eso primero: casi siempre es que
 falta `xlrd` o que el contenedor no sale a `geoportalgasolineras.es`. El
 geoportal además falla a rachas (503): si el diagnóstico dice FALLA una vez,
 repítelo antes de tocar nada.
+
+## El bot no contesta
+
+En este orden:
+
+1. `systemctl status gasolineras-bot`. Si reinicia en bucle, mira el porqué:
+   `journalctl -u gasolineras-bot -n 50 --no-pager`.
+2. El diagnóstico de arriba. La primera sección es **Telegram**:
+   - `token rechazado: revocado o mal copiado`: si has hecho `/revoke` en
+     @BotFather, el token viejo deja de valer al instante. Pon el nuevo en
+     `/etc/gasolineras.env` y reinicia.
+   - `conexion: FALLA`: el contenedor no sale a `api.telegram.org`.
+3. En el journal, `mensaje de un usuario no autorizado: id=NNN` quiere decir
+   que tu id no está en `GASOLINERAS_ALLOWED_IDS`. El bot también te contesta
+   con tu id.
+4. Recién arrancado, el bot atiende enseguida, pero la primera consulta espera
+   a que se descarguen los precios (5-10 s; hasta 90 s si una fuente no
+   responde). Si un país no carga, la respuesta lo dice arriba con 🛑.
 
 ## Cosas a tener en cuenta
 

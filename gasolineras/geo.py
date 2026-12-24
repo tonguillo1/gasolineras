@@ -5,6 +5,7 @@ import json
 import math
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -46,30 +47,55 @@ _nominatim_lock = threading.Lock()
 _nominatim_ultima = 0.0
 
 
+_cache_lugares: dict[tuple[str, str], Punto] = {}
+_LIMITADO = {429, 629}   # 629: codigo propio de Nominatim al limitar peticiones
+
+
 def geocodificar(texto: str, paises: str = PAISES_GEOCODIFICACION) -> Punto:
     """Nombre de lugar -> (lat, lon) via Nominatim, limitado a `paises`.
 
-    Nominatim pide un User-Agent identificable y max 1 req/s, que se respeta
-    aqui serializando las llamadas.
+    Nominatim pide un User-Agent identificable y max 1 req/s: se respeta
+    serializando las llamadas, y los lugares ya buscados no se repiten (un
+    pueblo no se mueve). Si limita (429/629) o falla (5xx), un reintento a
+    los 3 s; visto el 24/12/2026 un 629 suelto que a los 20 s ya era 200.
     """
     global _nominatim_ultima
+    clave = (" ".join(texto.lower().split()), paises)
+    if clave in _cache_lugares:
+        return _cache_lugares[clave]
     q = urllib.parse.urlencode(
         {"q": texto, "format": "json", "limit": 1, "countrycodes": paises, "addressdetails": 0}
     )
-    with _nominatim_lock:
-        espera = 1.0 - (time.monotonic() - _nominatim_ultima)
-        if espera > 0:
-            time.sleep(espera)
-        try:
-            res = _get(f"{NOMINATIM}?{q}", timeout=30)
-        except Exception as exc:
-            raise RutaError(f"no se pudo geocodificar {texto!r}: {exc}") from exc
-        finally:
-            _nominatim_ultima = time.monotonic()
+    res = None
+    for intento in range(2):
+        with _nominatim_lock:
+            espera = (1.0 if intento == 0 else 3.0) - (time.monotonic() - _nominatim_ultima)
+            if espera > 0:
+                time.sleep(espera)
+            try:
+                res = _get(f"{NOMINATIM}?{q}", timeout=30)
+                break
+            except urllib.error.HTTPError as exc:
+                limitado = exc.code in _LIMITADO or exc.code >= 500
+                if intento == 0 and limitado:
+                    continue
+                if limitado:
+                    raise RutaError("el buscador de lugares (OpenStreetMap) me esta limitando "
+                                    "o no responde; prueba en un minuto") from exc
+                raise RutaError(f"no se pudo geocodificar {texto!r}: {exc}") from exc
+            except Exception as exc:
+                if intento == 0:
+                    continue
+                raise RutaError(f"no se pudo geocodificar {texto!r}: {exc}") from exc
+            finally:
+                _nominatim_ultima = time.monotonic()
     if not res:
         donde = ", ".join(_NOMBRES_PAIS.get(c, c.upper()) for c in paises.split(","))
         raise RutaError(f"no encuentro ningun sitio llamado {texto!r} ({donde})")
-    return float(res[0]["lat"]), float(res[0]["lon"])
+    punto = float(res[0]["lat"]), float(res[0]["lon"])
+    if len(_cache_lugares) < 2000:
+        _cache_lugares[clave] = punto
+    return punto
 
 
 def ruta(origen: Punto, destino: Punto) -> tuple[list[Punto], float]:

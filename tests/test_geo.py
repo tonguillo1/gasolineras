@@ -51,5 +51,54 @@ class TestGeo(unittest.TestCase):
         self.assertEqual(geo.submuestrear([BCN]), [BCN])
 
 
+class TestGeocodificar(unittest.TestCase):
+    def setUp(self):
+        import urllib.error
+        self.HTTPError = urllib.error.HTTPError
+        self.orig = geo._get
+        geo._cache_lugares.clear()
+        geo._nominatim_ultima = 0.0
+        self.llamadas = []
+
+    def tearDown(self):
+        geo._get = self.orig
+
+    def _servir(self, *respuestas):
+        def get(url, timeout=60):
+            r = respuestas[min(len(self.llamadas), len(respuestas) - 1)]
+            self.llamadas.append(url)
+            if isinstance(r, int):
+                raise self.HTTPError(url, r, "x", {}, None)
+            return r
+        geo._get = get
+
+    def test_un_629_suelto_se_reintenta(self):
+        self._servir(629, [{"lat": "41.49", "lon": "2.03"}])
+        self.assertEqual(geo.geocodificar("Rubi"), (41.49, 2.03))
+        self.assertEqual(len(self.llamadas), 2)
+
+    def test_limitado_dos_veces_da_un_mensaje_claro(self):
+        self._servir(629)
+        with self.assertRaises(geo.RutaError) as cm:
+            geo.geocodificar("Rubi")
+        self.assertIn("prueba en un minuto", str(cm.exception))
+
+    def test_un_lugar_ya_buscado_no_se_vuelve_a_pedir(self):
+        self._servir([{"lat": "42.69", "lon": "2.89"}])
+        geo.geocodificar("Perpignan")
+        geo.geocodificar("  perpignan ")
+        self.assertEqual(len(self.llamadas), 1)
+
+    def test_busca_en_espana_francia_y_andorra(self):
+        self._servir([{"lat": "42.5", "lon": "1.5"}])
+        geo.geocodificar("Andorra la Vella")
+        self.assertIn("countrycodes=es%2Cfr%2Cad", self.llamadas[0])
+
+    def test_sin_resultados(self):
+        self._servir([])
+        with self.assertRaises(geo.RutaError):
+            geo.geocodificar("Sitioquenoexiste")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
