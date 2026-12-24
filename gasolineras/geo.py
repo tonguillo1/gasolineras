@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import json
 import math
+import threading
+import time
 import urllib.parse
 import urllib.request
 
 KM_POR_GRADO = 111.32
 OSRM = "https://router.project-osrm.org/route/v1/driving"
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
-UA = "gasolineras-bot/1.0 (uso personal; +https://github.com/tonguillo1/gasolineras)"
+UA = "gasolineras-bot/1.1 (uso personal; +https://github.com/tonguillo1/gasolineras)"
 
 Punto = tuple[float, float]  # (lat, lon)
 
@@ -32,20 +34,41 @@ def _get(url: str, timeout: int = 60) -> dict | list:
         return json.loads(r.read().decode("utf-8"))
 
 
-def geocodificar(texto: str) -> Punto:
-    """Nombre de lugar -> (lat, lon) via Nominatim, limitado a Espana.
+# Donde se buscan los nombres de lugar. Andorra entra aunque no haya precios de
+# alli: es origen o destino habitual desde Cataluna y la ruta cruza Espana o
+# Francia de todos modos.
+PAISES_GEOCODIFICACION = "es,fr,ad"
+_NOMBRES_PAIS = {"es": "Espana", "fr": "Francia", "ad": "Andorra", "pt": "Portugal"}
 
-    Nominatim pide un User-Agent identificable y max 1 req/s: no llamar en bucle.
+# Nominatim admite como maximo 1 peticion por segundo. Un /ruta hace dos
+# seguidas (origen y destino), y dos usuarios a la vez harian cuatro.
+_nominatim_lock = threading.Lock()
+_nominatim_ultima = 0.0
+
+
+def geocodificar(texto: str, paises: str = PAISES_GEOCODIFICACION) -> Punto:
+    """Nombre de lugar -> (lat, lon) via Nominatim, limitado a `paises`.
+
+    Nominatim pide un User-Agent identificable y max 1 req/s, que se respeta
+    aqui serializando las llamadas.
     """
+    global _nominatim_ultima
     q = urllib.parse.urlencode(
-        {"q": texto, "format": "json", "limit": 1, "countrycodes": "es", "addressdetails": 0}
+        {"q": texto, "format": "json", "limit": 1, "countrycodes": paises, "addressdetails": 0}
     )
-    try:
-        res = _get(f"{NOMINATIM}?{q}", timeout=30)
-    except Exception as exc:
-        raise RutaError(f"no se pudo geocodificar {texto!r}: {exc}") from exc
+    with _nominatim_lock:
+        espera = 1.0 - (time.monotonic() - _nominatim_ultima)
+        if espera > 0:
+            time.sleep(espera)
+        try:
+            res = _get(f"{NOMINATIM}?{q}", timeout=30)
+        except Exception as exc:
+            raise RutaError(f"no se pudo geocodificar {texto!r}: {exc}") from exc
+        finally:
+            _nominatim_ultima = time.monotonic()
     if not res:
-        raise RutaError(f"no encuentro ningun sitio llamado {texto!r} en Espana")
+        donde = ", ".join(_NOMBRES_PAIS.get(c, c.upper()) for c in paises.split(","))
+        raise RutaError(f"no encuentro ningun sitio llamado {texto!r} ({donde})")
     return float(res[0]["lat"]), float(res[0]["lon"])
 
 

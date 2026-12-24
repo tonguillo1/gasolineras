@@ -38,8 +38,12 @@ TZ_PENINSULA = ZoneInfo("Europe/Madrid")
 
 
 def ahora() -> datetime:
-    """Hora local peninsular, sea cual sea la zona del servidor."""
+    """Hora local peninsular, sea cual sea la zona del servidor.
+
+    Francia continental comparte zona (CET/CEST), asi que vale para ambos."""
     return datetime.now(TZ_PENINSULA)
+
+
 _FRANJA = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
 _VEINTICUATRO = re.compile(r"^24\s*H(ORAS)?$")
 _DIA_ENTERO = (0, 1440)
@@ -133,3 +137,31 @@ def parse(crudo: str) -> Horario:
     # Un solo dia declarado, o nada reconocible, no permite decidir.
     fiable = reconocido and len(declarados) >= 2
     return Horario(tramos=tramos, fiable=fiable, crudo=crudo)
+
+
+def _hhmm(m: int) -> str:
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def describir(tramos: dict[int, list[tuple[int, int]]]) -> str:
+    """Tramos -> texto compacto con la misma notacion que el ministerio.
+
+    {0..4: [(390, 1170)], 5: [], 6: [(420, 780)]} -> 'L-V: 06:30-19:30; D: 07:00-13:00'
+    Los dias sin franjas (cerrados) no aparecen.
+    """
+    def franjas(d):
+        return tuple(sorted(tramos.get(d, ())))
+
+    if all(franjas(d) == ((0, 1440),) for d in range(7)):
+        return "L-D: 24H"
+    partes, d = [], 0
+    while d < 7:
+        f, ini = franjas(d), d
+        while d + 1 < 7 and franjas(d + 1) == f:
+            d += 1
+        if f:
+            dias = DIAS[ini] if ini == d else f"{DIAS[ini]}-{DIAS[d]}"
+            horas = "24H" if f == ((0, 1440),) else " y ".join(f"{_hhmm(a)}-{_hhmm(b)}" for a, b in f)
+            partes.append(f"{dias}: {horas}")
+        d += 1
+    return "; ".join(partes) or "cerrada todos los dias"

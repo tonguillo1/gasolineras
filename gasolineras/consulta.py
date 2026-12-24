@@ -1,7 +1,8 @@
 """Busqueda de estaciones por cercania o a lo largo de un trayecto."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from . import geo
@@ -12,6 +13,8 @@ from .horarios import ahora
 # usuario 12 km para ahorrar 20 centimos, asi que el ranking penaliza la
 # distancia: ida y vuelta, a un consumo tipico, convertido a euros.
 CONSUMO_L_100KM = 6.5
+# Litros sobre los que se reparte el coste del desvio (y se calcula el ahorro).
+LITROS_REPOSTAJE = 50.0
 
 
 @dataclass(frozen=True)
@@ -37,8 +40,9 @@ class Informe:
     maximo: float | None
     n_consideradas: int
     n_descartadas_cerradas: int
+    paises: frozenset[str] = frozenset()   # de que padrones salen los candidatos
 
-    def ahorro_vs_media(self, r: Resultado, litros: float = 50.0) -> float | None:
+    def ahorro_vs_media(self, r: Resultado, litros: float = LITROS_REPOSTAJE) -> float | None:
         return None if self.media is None else (self.media - r.precio) * litros
 
 
@@ -60,6 +64,7 @@ def _informe(
         maximo=precios[-1] if precios else None,
         n_consideradas=len(precios),
         n_descartadas_cerradas=descartadas,
+        paises=frozenset(r.estacion.pais for r in candidatos),
     )
 
 
@@ -94,21 +99,39 @@ def cerca(
         candidatos.append(Resultado(e, precio, d, None, ab))
 
     inf = _informe(candidatos, fecha, producto, descartadas)
-    clave = (
-        (lambda r: (r.precio + _coste_desvio(r.distancia_km, r.precio) / 50.0, r.distancia_km))
-        if penalizar_desvio
-        else (lambda r: (r.precio, r.distancia_km))
-    )
-    return Informe(
-        resultados=sorted(candidatos, key=clave)[:n],
-        fecha_fuente=inf.fecha_fuente,
-        producto=inf.producto,
-        media=inf.media,
-        minimo=inf.minimo,
-        maximo=inf.maximo,
-        n_consideradas=inf.n_consideradas,
-        n_descartadas_cerradas=inf.n_descartadas_cerradas,
-    )
+    if penalizar_desvio:
+        # Precio efectivo por litro sobre un repostaje de LITROS_REPOSTAJE.
+        def clave(r): return (r.precio + _coste_desvio(r.distancia_km, r.precio) / LITROS_REPOSTAJE, r.distancia_km)
+    else:
+        def clave(r): return (r.precio, r.distancia_km)
+    return replace(inf, resultados=sorted(candidatos, key=clave)[:n])
+
+
+def _indice_segmentos(via: list[geo.Punto], margen_km: float):
+    """Rejilla lat/lon -> segmentos de la ruta que pasan a <= margen_km.
+
+    Sin esto, cada estacion de la caja que envuelve la ruta se mide contra
+    todos los segmentos: con Espana y Francia cargadas, un Barcelona-Paris son
+    millones de distancias en Python puro. Con la rejilla cada estacion mira
+    solo los segmentos de su celda.
+
+    El margen en grados de longitud se calcula con la latitud MAS ALTA de la
+    ruta (mas un margen): ahi un grado mide menos, asi que es el margen mas
+    ancho que puede hacer falta. Antes se usaba la latitud de salida, y en una
+    ruta hacia el norte la caja se quedaba corta por el extremo norte.
+    """
+    lat_max = min(89.0, max(abs(q[0]) for q in via) + margen_km / geo.KM_POR_GRADO)
+    d_lat = margen_km / geo.KM_POR_GRADO
+    d_lon = margen_km / (geo.KM_POR_GRADO * math.cos(math.radians(lat_max)))
+    celda_lat, celda_lon = max(d_lat, 1e-6), max(d_lon, 1e-6)
+    rejilla: dict[tuple[int, int], list[int]] = {}
+    for i, (a, b) in enumerate(zip(via, via[1:])):
+        la0, la1 = sorted((a[0], b[0]))
+        lo0, lo1 = sorted((a[1], b[1]))
+        for ci in range(math.floor((la0 - d_lat) / celda_lat), math.floor((la1 + d_lat) / celda_lat) + 1):
+            for cj in range(math.floor((lo0 - d_lon) / celda_lon), math.floor((lo1 + d_lon) / celda_lon) + 1):
+                rejilla.setdefault((ci, cj), []).append(i)
+    return rejilla, celda_lat, celda_lon
 
 
 def trayecto(
@@ -128,20 +151,13 @@ def trayecto(
     """
     cuando = cuando or ahora()
     via = geo.submuestrear(pts)
-    if not via:
+    if len(via) < 2:
         return _informe([], fecha, producto, 0)
 
-    import math
-
-    grado_lat = desvio_km / geo.KM_POR_GRADO
-    grado_lon = desvio_km / (geo.KM_POR_GRADO * math.cos(math.radians(via[0][0])))
-    lats = [q[0] for q in via]
-    lons = [q[1] for q in via]
-    lo_la, hi_la = min(lats) - grado_lat, max(lats) + grado_lat
-    lo_lo, hi_lo = min(lons) - grado_lon, max(lons) + grado_lon
-
+    rejilla, celda_lat, celda_lon = _indice_segmentos(via, desvio_km)
+    segmentos = list(zip(via, via[1:]))
     acum = [0.0]
-    for a, b in zip(via, via[1:]):
+    for a, b in segmentos:
         acum.append(acum[-1] + geo.haversine(*a, *b))
 
     candidatos: list[Resultado] = []
@@ -150,31 +166,22 @@ def trayecto(
         precio = e.precio(producto)
         if precio is None:
             continue
-        if not (lo_la <= e.lat <= hi_la and lo_lo <= e.lon <= hi_lo):
-            continue  # descarte barato antes de medir contra cada segmento
-        mejor, mejor_i = float("inf"), 0
-        for i, (a, b) in enumerate(zip(via, via[1:])):
-            d = geo.dist_a_segmento((e.lat, e.lon), a, b)
-            if d < mejor:
-                mejor, mejor_i = d, i
-                if d < 0.05:
-                    break
+        cerca_de = rejilla.get((math.floor(e.lat / celda_lat), math.floor(e.lon / celda_lon)))
+        if not cerca_de:
+            continue
+        mejor, mejor_i = min((geo.dist_a_segmento((e.lat, e.lon), *segmentos[i]), i) for i in cerca_de)
         if mejor > desvio_km:
             continue
         ab = e.abierta(cuando)
         if solo_abiertas and ab is False:
             descartadas += 1
             continue
-        candidatos.append(Resultado(e, precio, mejor, acum[mejor_i], ab))
+        # Punto kilometrico: inicio del tramo mas lo recorrido hasta la
+        # proyeccion de la estacion sobre el (Pitagoras en el plano local).
+        a, b = segmentos[mejor_i]
+        hasta_a = geo.haversine(a[0], a[1], e.lat, e.lon)
+        recorrido = min(math.sqrt(max(0.0, hasta_a ** 2 - mejor ** 2)), acum[mejor_i + 1] - acum[mejor_i])
+        candidatos.append(Resultado(e, precio, mejor, acum[mejor_i] + recorrido, ab))
 
     inf = _informe(candidatos, fecha, producto, descartadas)
-    return Informe(
-        resultados=sorted(candidatos, key=lambda r: (r.precio, r.distancia_km))[:n],
-        fecha_fuente=inf.fecha_fuente,
-        producto=inf.producto,
-        media=inf.media,
-        minimo=inf.minimo,
-        maximo=inf.maximo,
-        n_consideradas=inf.n_consideradas,
-        n_descartadas_cerradas=inf.n_descartadas_cerradas,
-    )
+    return replace(inf, resultados=sorted(candidatos, key=lambda r: (r.precio, r.distancia_km))[:n])

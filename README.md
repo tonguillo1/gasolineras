@@ -1,8 +1,8 @@
 # gasolineras
 
 Bot de Telegram que dice qué gasolinera te sale más barata **en tu zona** o **a lo
-largo de un trayecto**, con los datos abiertos del Ministerio para la Transición
-Ecológica.
+largo de un trayecto**, en **España y Francia**, con los datos abiertos oficiales
+de cada país (Ministerio para la Transición Ecológica y DGCCRF).
 
 ```
 🟢 1.469 €/L — PLENERGY
@@ -13,12 +13,19 @@ Ecológica.
 
 ## De dónde salen los datos
 
+Cada país es un padrón independiente con sus propias fuentes. Si uno falla, el
+otro sigue funcionando. `GASOLINERAS_PAISES=es` desactiva Francia.
+
+### España
+
 Dos fuentes oficiales del mismo padrón, probadas en este orden:
 
 1. **El fichero del geoportal del ministerio** —
    `https://geoportalgasolineras.es/resources/files/preciosEESS_es.xls`
    Excel 97, ~7,9 MB, unas 11.400 estaciones, actualizado cada hora. Es la
-   fuente que se usa hoy.
+   fuente que se usa hoy. **Falla a rachas**: el 24/12/2026 dio 503 en 3 de 6
+   peticiones seguidas, con 200 entre medias. Por eso cada descarga se reintenta
+   dos veces (a los 2 y 5 s) antes de pasar a la siguiente fuente.
 2. **El servicio REST de la sede**, que era el original. En diciembre de 2026
    dejó de responder: devuelve 503 en todas sus rutas, `/Help` incluida,
    mientras la raíz del host sigue dando 200. El ministerio está moviendo
@@ -31,14 +38,49 @@ Los visores de prensa que circulan (Datadista y compañía) pintan este mismo
 padrón, pero **no sirven como fuente**: preprocesan en su backend y publican un
 fichero propio que responde 403 si lo pides desde fuera.
 
+### Francia
+
+Flujo oficial de [prix-carburants.gouv.fr](https://www.prix-carburants.gouv.fr/)
+(DGCCRF, Licence Ouverte / Etalab 2.0). Unas 9.850 estaciones, de las que ~9.600
+tienen algún precio vigente:
+
+1. **`https://donnees.roulez-eco.fr/opendata/instantane`**: ZIP de ~1 MB con un
+   XML de ~12 MB. Es el origen.
+2. **Dataset v2 de `data.economie.gouv.fr`** (Opendatasoft), exportado en JSON
+   pidiendo solo las columnas necesarias: ~1,8 MB comprimido. Se recolecta del
+   anterior cada 10-15 min. Comprobado el 24/12/2026: las dos dan las mismas
+   9.592 estaciones; 8 difieren en precio porque una copia era 24 min más nueva.
+
+Diferencias con España que se notan en el bot:
+
+| Rareza | Consecuencia |
+|---|---|
+| **No hay marca/rótulo** en los datos | Se muestran dirección y localidad, sin marca |
+| Cada precio trae su fecha (`maj`); hay estaciones que dejan de actualizar | Se **descartan** los precios de más de 30 días (`GASOLINERAS_FR_MAX_DIAS`) y se avisa en la línea de los de más de 4 días. El 24/12/2026, 7.544 de 33.416 precios tenían más de una semana |
+| La 95 habitual es **E10** (SP95-E10), no E5 | `/producto e10`. Solo ~2.700 estaciones venden SP95 (E5), frente a ~7.600 con E10 |
+| `roulez-eco` sirve desde varios nodos con copias de distinta hora | En tres peticiones seguidas llegaron ficheros de las 19:20, 20:10 y 19:50 UTC. La fecha que muestra el bot es la del ZIP, así que se ve cuál ha tocado |
+| Las horas son locales aunque el JSON diga `+00:00` | Coinciden al segundo con las del XML, que no llevan zona: se ignora el sufijo |
+| Coordenadas en grados × 100.000 | `4277664` = 42,77664 |
+| `automate-24-24` | Surtidor con tarjeta a cualquier hora: se considera abierta siempre |
+
+⚠️ **El 31 % de las estaciones francesas sale con horario ⚪ (desconocido)**,
+frente al 4,5 % en España. No es un fallo del parser: 1.493 declaran los 7 días
+abiertos sin ninguna hora, 1.242 no declaran horario y 248 se declaran cerradas
+todos los días pese a tener precios vigentes. Como en España, no se descartan:
+se marcan como dudosas.
+
 ### Cómo se elige de dónde salen los datos
 
 En tres fases, y en este orden:
 
 1. **Copia local aún fresca** (menos de 30 min), para no bajar 8 MB en cada consulta.
-2. **Descarga en vivo**, fuente por fuente.
+2. **Descarga en vivo**, fuente por fuente, con dos reintentos ante 5xx o fallo de red.
 3. **Último recurso**: la copia local *más reciente de cualquier fuente*, sea de
-   cuándo sea, y el bot lo dice en el mensaje con un 🛑.
+   cuándo sea. Si sus datos tienen más de 2 h, el bot lo dice con un 🛑. Una
+   copia de hace media hora no se anuncia: es tan buena como la descarga.
+
+Esto es por país. Los avisos solo salen para los países que aparecen en la
+respuesta: buscar en Rubí no avisa de que los datos de Francia sean viejos.
 
 La fase 3 va al final, y no fuente por fuente, por un fallo concreto: cuando el
 REST murió, su copia local de dos semanas antes bastaba para servirse **sin
@@ -51,8 +93,9 @@ Para ver qué está pasando, `/diag` en Telegram o, en el servidor:
 python3 -m gasolineras.diagnostico
 ```
 
-Dice, fuente por fuente, si se puede descargar, qué edad tienen los datos y qué
-copia local hay guardada. Sale con código 1 si se está sirviendo una copia.
+Dice, país por país y fuente por fuente, si se puede descargar, qué edad tienen
+los datos y qué copia local hay guardada. Sale con código 1 si algún país está
+sirviendo una copia o no tiene datos.
 
 ## Uso
 
@@ -61,8 +104,8 @@ Manda tu **ubicación** por Telegram y devuelve las más baratas alrededor.
 | Comando | Qué hace |
 |---|---|
 | (ubicación) | Las 5 más baratas en tu radio |
-| `/ruta Barcelona a Lleida` | Las más baratas a lo largo del camino |
-| `/producto goa` | `g95` `g98` `goa` `goa+` `glp` `gnc` `adblue` |
+| `/ruta Barcelona a Lleida` | Las más baratas a lo largo del camino. Admite lugares de España, Francia y Andorra |
+| `/producto goa` | `g95` `e10` `g98` `goa` `goa+` `glp` `e85` `gnc` `adblue`. En Francia solo hay `g95` `e10` `g98` `goa` `glp` `e85` |
 | `/radio 15` | Radio de búsqueda en km |
 | `/abiertas` | Alternar si se descartan las cerradas |
 | `/orden precio` | Ordenar solo por precio, sin descontar el desvío |
@@ -92,7 +135,7 @@ export GASOLINERAS_ALLOWED_IDS=... # tu ID de @userinfobot, recomendado
 
 ## Rarezas de la fuente, por si tocas el código
 
-Todo esto está verificado contra el servicio real (26/10/2026) y es la razón de
+Todo esto (España) está verificado contra el servicio real (26/10/2026) y es la razón de
 que `fuente.py` y `horarios.py` parezcan más complicados de lo necesario:
 
 | Rareza | Consecuencia |
@@ -120,8 +163,8 @@ El campo `Horario` no está documentado. El parser se derivó inspeccionando las
   declaración en origen. No se pueden arreglar, pero tampoco tratarlas como
   cerradas, así que se marcan **no fiables** (⚪) y nunca se descartan.
 
-Cobertura actual: 95,7 % de las estaciones con franjas utilizables, 4,3 % marcadas
-no fiables, 0 que el parser acepte y deje sin horario.
+Cobertura (24/12/2026): 95,5 % de las estaciones con franjas utilizables, 4,5 %
+marcadas no fiables, 0 que el parser acepte y deje sin horario.
 
 Los horarios son **hora peninsular**, no la del servidor: un LXC en UTC desplazaría
 el filtro. Por eso nunca se usa `datetime.now()` a secas, sino
@@ -130,7 +173,14 @@ el filtro. Por eso nunca se usa `datetime.now()` a secas, sino
 ## Limitaciones conocidas
 
 - **Canarias**: el filtro de apertura usa hora peninsular. Allí va una hora
-  desplazado. Habría que resolverlo por provincia.
+  desplazado. Habría que resolverlo por provincia. Francia continental comparte
+  zona horaria con la península; Córcega también. Los territorios de ultramar
+  no aparecen en el flujo francés.
+- **Andorra y Portugal no tienen datos**: no hay un flujo abierto equivalente
+  integrado. `/ruta` puede empezar o acabar en Andorra, pero no verás sus precios.
+- **Comparar entre países solo vale si los dos están al día**. Si España lleva
+  horas en copia local y Francia no, la mezcla engaña. El aviso de antigüedad
+  sale por país precisamente para eso.
 - **`/ruta` depende del servidor público de demostración de OSRM**, que no tiene
   SLA. Si se cae, el comando falla; el resto del bot sigue funcionando. Para uso
   intensivo, levantar OSRM propio u openrouteservice con clave.
@@ -140,18 +190,16 @@ el filtro. Por eso nunca se usa `datetime.now()` a secas, sino
   declaración se propaga tal cual. Tampoco recogen descuentos de cliente
   (tarjeta de socio, Esclat/Bonpreu, Repsol Waylet...): el padrón lleva el PVP,
   así que el cartel de la estación puede ser más bajo de lo que se ve aquí.
-- **El servicio del ministerio se cae con cierta frecuencia** (503 desde su
-  IIS). Cuando pasa, se sirve la última copia local y, si tiene más de 2 h, el
-  mensaje lo avisa en la primera línea. Una respuesta que no sea un JSON válido
-  con `ResultadoConsulta: OK` nunca sobrescribe la copia buena.
+- **Los servicios oficiales se caen con cierta frecuencia** (503). Cuando pasa,
+  se reintenta, después se sirve la última copia local y, si tiene más de 2 h,
+  el mensaje lo avisa en la primera línea. Una respuesta que no pase la
+  validación de su formato nunca sobrescribe la copia buena.
 
 ## Tests
 
 ```bash
-python3 tests/test_horarios.py
-python3 tests/test_geo.py
-python3 tests/test_fuente.py
-python3 tests/cobertura.py '~/.cache/gasolineras/*EstacionesTerrestres%2F.json'
+for t in tests/test_*.py; do python3 "$t" || break; done
+python3 tests/cobertura.py      # usa las copias de la cache de los dos países
 ```
 
 `cobertura.py` no es un test unitario: pasa el parser por todos los horarios

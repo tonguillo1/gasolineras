@@ -66,21 +66,31 @@ systemctl restart gasolineras-bot
 El diagnóstico antes de reiniciar dice si el contenedor llega a las fuentes y de
 cuándo son los datos. Si imprime `copia local` en vez de `descarga: OK`, el bot
 va a servir precios viejos y hay que resolver eso primero: casi siempre es que
-falta `xlrd` o que el contenedor no sale a `geoportalgasolineras.es`.
+falta `xlrd` o que el contenedor no sale a `geoportalgasolineras.es`. El
+geoportal además falla a rachas (503): si el diagnóstico dice FALLA una vez,
+repítelo antes de tocar nada.
 
 ## Cosas a tener en cuenta
 
-- **No hace falta cron.** El bot se refresca solo cada 30 min en segundo plano,
-  al mismo ritmo al que publica el ministerio.
+- **No hace falta cron.** El bot se refresca solo cada 30 min en segundo plano.
+  El ministerio publica cada hora y Francia cada 10 min.
 - **No necesita puertos abiertos ni TLS**: habla con Telegram por *long polling*,
   conexion saliente. No expongas nada.
-- **Salida a Internet necesaria**: `geoportalgasolineras.es` (la fuente de
-  precios), `api.telegram.org` y, para `/ruta`, `router.project-osrm.org` y
+- **Salida a Internet necesaria**: `geoportalgasolineras.es` (precios de
+  España), `donnees.roulez-eco.fr` y `data.economie.gouv.fr` (Francia),
+  `api.telegram.org` y, para `/ruta`, `router.project-osrm.org` y
   `nominatim.openstreetmap.org`. `sedeaplicaciones.minetur.gob.es` solo hace
-  falta si algún día vuelve el servicio REST de respaldo.
-- `MemoryMax=400M` corta por lo sano si algo se desmadra. Si el padron crece,
-  sube el limite antes de que systemd mate el servicio.
+  falta si algún día vuelve el servicio REST de respaldo. Si filtras la salida
+  del contenedor, **añade los dos hosts franceses antes de actualizar**; si no,
+  Francia saldrá sin datos (España sigue funcionando).
+- `MemoryMax=400M` corta por lo sano si algo se desmadra. Medido con España y
+  Francia cargadas y dos recargas seguidas: pico de ~160 MB de RSS. Hay margen.
 - Este bot no es critico: no lo metas en el mismo contenedor que nada de
   produccion.
 - El token va en `/etc/gasolineras.env` con permisos 600, nunca en el
   repositorio ni en la linea de comandos (quedaria en el historial del shell).
+- Hasta el commit `37c179d` httpx escribia en el log la URL de cada peticion a
+  Telegram, **con el token dentro**. Si el bot corrio con una version anterior,
+  el token esta en el journal (o en `docker logs`): **revocalo en @BotFather**
+  (`/revoke`), pon el nuevo en `/etc/gasolineras.env` y reinicia. Bajar el nivel
+  de log no borra lo ya escrito.

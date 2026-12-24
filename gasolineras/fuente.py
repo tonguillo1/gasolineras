@@ -28,14 +28,16 @@ Y propias del REST, si algun dia vuelve:
 """
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import os
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -46,7 +48,7 @@ log = logging.getLogger(__name__)
 XLS_URL = "https://geoportalgasolineras.es/resources/files/preciosEESS_es.xls"
 REST_BASE = "https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes"
 REST_PATH = "/EstacionesTerrestres/"  # la barra final es obligatoria o responde 404
-UA = "gasolineras-bot/1.1 (uso personal; +https://github.com/tonguillo1/gasolineras)"
+UA = "gasolineras-bot/1.2 (uso personal; +https://github.com/tonguillo1/gasolineras)"
 CACHE_DIR = Path(os.environ.get("GASOLINERAS_CACHE", Path.home() / ".cache" / "gasolineras"))
 CACHE_TTL = int(os.environ.get("GASOLINERAS_TTL", 1800))
 OLE2 = b"\xd0\xcf\x11\xe0"  # firma de los .xls de Excel 97
@@ -63,13 +65,17 @@ def _norm(s: object) -> str:
 
 
 # alias -> (nombre de columna normalizado, etiqueta para el usuario). El nombre
-# normalizado es el mismo en el XLS y en el JSON del REST.
+# normalizado es el mismo en el XLS y en el JSON del REST. Los alias son los
+# que ve el usuario y los mismos para todos los paises; francia.py mapea los
+# suyos (SP95, E10, Gazole...) a estos.
 PRODUCTOS: dict[str, tuple[str, str]] = {
     "g95": ("precio gasolina 95 e5", "Gasolina 95"),
+    "e10": ("precio gasolina 95 e10", "Gasolina 95 E10"),
     "g98": ("precio gasolina 98 e5", "Gasolina 98"),
     "goa": ("precio gasoleo a", "Gasoleo A"),
     "goa+": ("precio gasoleo premium", "Gasoleo Premium"),
     "glp": ("precio gases licuados del petroleo", "GLP"),
+    "e85": ("precio gasolina 95 e85", "E85 (bioetanol)"),
     "gnc": ("precio gas natural comprimido", "GNC"),
     "adblue": ("precio adblue", "AdBlue"),
 }
@@ -96,6 +102,10 @@ class Estacion:
     lon: float
     horario: Horario
     precios: dict[str, float]
+    pais: str = "ES"
+    # Cuando se publico cada precio, si la fuente lo da por producto (Francia).
+    # El padron espanol solo trae una fecha global.
+    actualizado: dict[str, datetime] = field(default_factory=dict)
 
     def precio(self, producto: str) -> float | None:
         return self.precios.get(producto)
@@ -128,17 +138,43 @@ def _construir(campos: dict[str, object], precios: dict[str, float]) -> Estacion
 
 # ------------------------------------------------------------ descarga
 
+# Esperas entre reintentos. El geoportal falla a rachas: el 24/12/2026 dio 503
+# en 3 de 6 peticiones seguidas, con 200 entre medias. Sin reintentar, la mitad
+# de los refrescos acababan en la copia local.
+ESPERAS_REINTENTO: tuple[float, ...] = (2.0, 5.0)
+
+
 def _descargar(url: str, valido) -> bytes:
     """Pide url y devuelve el cuerpo solo si `valido` lo acepta.
 
-    Sin red de seguridad a proposito: quien decide si vale una copia local es
-    cargar(), que compara la de todas las fuentes. Antes esto caia a la copia
-    local a cualquier edad, y con el REST muerto desde primeros de mes el bot
-    servia precios de dos semanas como si fueran de hoy.
+    Reintenta los fallos de red y los 5xx; un 4xx o un cuerpo invalido no
+    mejoran reintentando. Sin red de seguridad a proposito: quien decide si
+    vale una copia local es cargar_padron(), que compara la de todas las
+    fuentes. Antes esto caia a la copia local a cualquier edad, y con el REST
+    muerto el bot servia precios de dos semanas como si fueran de hoy.
     """
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        crudo = r.read()
+    # gzip: el JSON frances baja en 1,8 MB en vez de 14. urllib no lo
+    # descomprime solo, asi que se hace aqui si el servidor lo ha usado.
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
+    for intento, espera in enumerate((*ESPERAS_REINTENTO, None)):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                crudo = r.read()
+                cabeceras = getattr(r, "headers", None) or {}
+                if (cabeceras.get("Content-Encoding") or "").lower() == "gzip":
+                    crudo = gzip.decompress(crudo)
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 or espera is None:
+                raise
+            log.info("%s: HTTP %s, reintento %d en %.0f s", urllib.parse.urlparse(url).netloc,
+                     exc.code, intento + 1, espera)
+        except OSError as exc:
+            if espera is None:
+                raise
+            log.info("%s: %s, reintento %d en %.0f s", urllib.parse.urlparse(url).netloc,
+                     exc, intento + 1, espera)
+        time.sleep(espera)
     if not valido(crudo):
         raise FuenteError(f"{urllib.parse.urlparse(url).netloc} no devolvio datos de precios")
     return crudo
@@ -288,8 +324,8 @@ class Padron:
         return " | ".join(partes)
 
 
-def cargar_padron() -> Padron:
-    """El padron nacional, con de donde ha salido.
+def cargar_padron(fuentes: tuple[Fuente, ...] | None = None) -> Padron:
+    """El padron de un pais, con de donde ha salido. Por defecto, Espana.
 
     Tres fases, en este orden:
       1. Copia local aun fresca (menos de CACHE_TTL), para no bajar 8 MB a cada
@@ -302,10 +338,11 @@ def cargar_padron() -> Padron:
     de hace dos semanas bastaba para servirla sin intentar siquiera la otra
     fuente.
     """
+    fuentes = FUENTES if fuentes is None else fuentes
     incidencias: list[str] = []
 
     # 1. copia fresca
-    for f in FUENTES:
+    for f in fuentes:
         guardada = _leer_cache(f.clave)
         if guardada and (ahora() - guardada[1]).total_seconds() < CACHE_TTL:
             try:
@@ -317,7 +354,7 @@ def cargar_padron() -> Padron:
                     return Padron(estaciones, fecha, f.nombre, False, guardada[1], tuple(incidencias))
 
     # 2. descarga
-    for f in FUENTES:
+    for f in fuentes:
         try:
             crudo = _descargar(f.url, f.valido)
             estaciones, fecha = f.parse(crudo)
@@ -332,7 +369,7 @@ def cargar_padron() -> Padron:
         incidencias.append(f"{f.nombre}: sin estaciones utilizables")
 
     # 3. copia local, la mas reciente, a cualquier edad
-    candidatas = [(f, g) for f in FUENTES if (g := _leer_cache(f.clave))]
+    candidatas = [(f, g) for f in fuentes if (g := _leer_cache(f.clave))]
     for f, (crudo, cuando) in sorted(candidatas, key=lambda t: t[1][1], reverse=True):
         try:
             estaciones, fecha = f.parse(crudo)

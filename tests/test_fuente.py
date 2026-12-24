@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 os.environ.setdefault("GASOLINERAS_CACHE", tempfile.mkdtemp())
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import urllib.error
 import urllib.request
 from gasolineras import consulta, fuente
 from gasolineras.horarios import TZ_PENINSULA, parse as parse_horario
@@ -42,6 +43,7 @@ class TestPrioridadDeFuentes(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         fuente.CACHE_DIR = self.tmp
         fuente.CACHE_TTL = 1800
+        fuente.ESPERAS_REINTENTO = ()   # sin esperas reales en los tests
         self.original_urlopen = urllib.request.urlopen
         self.original_fuentes = fuente.FUENTES
         self.servido = {}
@@ -264,6 +266,47 @@ class TestHojaGeoportal(unittest.TestCase):
         cab = [c for c in CABECERA if c != "Latitud"]
         with self.assertRaises(fuente.FuenteError):
             fuente.estaciones_de_hoja(_Hoja([*METADATOS, cab, _fila()[:len(cab)]]))
+
+
+class TestReintentos(unittest.TestCase):
+    """El geoportal da 503 a rachas: un 503 suelto no debe tirar el refresco."""
+
+    def setUp(self):
+        self.original = urllib.request.urlopen
+        self.esperas = fuente.ESPERAS_REINTENTO
+        fuente.ESPERAS_REINTENTO = (0, 0)
+        self.llamadas = 0
+
+    def tearDown(self):
+        urllib.request.urlopen = self.original
+        fuente.ESPERAS_REINTENTO = self.esperas
+
+    def _servir(self, codigos):
+        import urllib.error
+        def urlopen(req, *a, **k):
+            codigo = codigos[min(self.llamadas, len(codigos) - 1)]
+            self.llamadas += 1
+            if codigo != 200:
+                raise urllib.error.HTTPError(req.full_url, codigo, "x", {}, None)
+            return _Resp(b"datos")
+        urllib.request.urlopen = urlopen
+
+    def test_un_503_y_luego_200_vale(self):
+        self._servir([503, 200])
+        self.assertEqual(fuente._descargar("https://a.test/x", lambda b: True), b"datos")
+        self.assertEqual(self.llamadas, 2)
+
+    def test_503_persistente_falla_tras_tres_intentos(self):
+        self._servir([503])
+        with self.assertRaises(urllib.error.HTTPError):
+            fuente._descargar("https://a.test/x", lambda b: True)
+        self.assertEqual(self.llamadas, 3)
+
+    def test_un_404_no_se_reintenta(self):
+        self._servir([404])
+        with self.assertRaises(urllib.error.HTTPError):
+            fuente._descargar("https://a.test/x", lambda b: True)
+        self.assertEqual(self.llamadas, 1)
 
 
 if __name__ == "__main__":
