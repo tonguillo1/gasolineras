@@ -42,7 +42,14 @@ fichero propio que responde 403 si lo pides desde fuera.
 
 Flujo oficial de [prix-carburants.gouv.fr](https://www.prix-carburants.gouv.fr/)
 (DGCCRF, Licence Ouverte / Etalab 2.0). Unas 9.850 estaciones, de las que ~9.600
-tienen algún precio vigente:
+tienen algún precio vigente. El flujo no trae la marca: el nombre sale de
+[OpenStreetMap](https://www.openstreetmap.org/copyright) (© colaboradores de
+OpenStreetMap, ODbL), por el id oficial que OSM guarda en
+`ref:FR:prix-carburants` o, si no, por la gasolinera más cercana a menos de
+150 m. Se baja una vez a la semana (Overpass, ~8 MB) y se guarda en la caché;
+si falla, el bot sigue con los nombres que tenga.
+
+Fuentes de precios:
 
 1. **`https://donnees.roulez-eco.fr/opendata/instantane`**: ZIP de ~1 MB con un
    XML de ~12 MB. Es el origen.

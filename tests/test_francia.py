@@ -211,3 +211,32 @@ class TestDescribir(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNombresOSM(unittest.TestCase):
+    """El rotulo frances sale de OSM: por id oficial y, si no, por cercania."""
+
+    OVERPASS = json.dumps({"elements": [
+        {"type": "node", "lat": 42.77664, "lon": 2.91638,
+         "tags": {"amenity": "fuel", "brand": "Intermarché", "ref:FR:prix-carburants": "66530001"}},
+        {"type": "way", "center": {"lat": 43.0, "lon": 3.0},
+         "tags": {"amenity": "fuel", "name": "Garage du Port"}},
+        {"type": "node", "lat": 44.0, "lon": 4.0, "tags": {"amenity": "fuel"}},
+    ]}).encode()
+
+    def est(self, id_, lat, lon):
+        return francia.Estacion(id=id_, rotulo="", direccion="", municipio="", provincia="",
+                                lat=lat, lon=lon, horario=None, precios={}, pais="FR")
+
+    def test_compactar(self):
+        d = francia.compactar_osm(self.OVERPASS)
+        self.assertEqual(d["ref"], {"66530001": "Intermarché"})
+        self.assertEqual(len(d["pos"]), 2)  # la que no tiene nombre no entra
+
+    def test_nombrar(self):
+        d = francia.compactar_osm(self.OVERPASS)
+        por_id = self.est("FR66530001", 10.0, 10.0)        # lejos de todo: gana el id
+        cerca = self.est("FR1", 43.0005, 3.0)              # ~56 m
+        lejos = self.est("FR2", 43.003, 3.0)               # ~330 m
+        r = francia.nombrar([por_id, cerca, lejos], d)
+        self.assertEqual([e.rotulo for e in r], ["Intermarché", "Garage du Port", ""])

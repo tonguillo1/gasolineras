@@ -13,7 +13,9 @@ orden:
 
 Comprobado contra el servicio real el 24/12/2026 (9.851 estaciones en ambos).
 Diferencias con los datos espanoles que importan aqui:
-  - No hay marca ni rotulo: solo direccion y localidad.
+  - No hay marca ni rotulo: solo direccion y localidad. El nombre sale de
+    OpenStreetMap (ver nombrar): por el id oficial, que OSM guarda en
+    'ref:FR:prix-carburants', y si no, por la gasolinera mas cercana.
   - Coordenadas en grados x 100.000 ('4277664' = 42,77664).
   - Cada precio trae su fecha ('maj'). Hay estaciones que dejan de actualizar
     y su ultimo precio se queda meses publicado: de 33.416 precios, 7.544
@@ -30,10 +32,15 @@ from __future__ import annotations
 
 import io
 import json
+import logging
+import math
 import os
+import threading
+import urllib.request
 import urllib.parse
 import zipfile
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 from xml.etree import ElementTree as ET
 
 from . import fuente
@@ -301,6 +308,91 @@ FUENTES = (
 )
 
 
+# --- Nombres desde OpenStreetMap (ODbL, (c) colaboradores de OpenStreetMap) ---
+# Medido el 25/12/2026: de 9.599 estaciones, 9.560 por id, 17 por posicion
+# (mediana 26 m) y 22 sin nombre. Una consulta a la semana: el Overpass publico
+# pide no automatizar mas que eso, y el principal estaba saturado (502).
+OSM_URLS = ("https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter")
+OSM_CONSULTA = ('[out:json][timeout:240];area["ISO3166-1"="FR"][admin_level=2]->.a;'
+                "nwr[amenity=fuel](area.a);out center tags;")
+OSM_CLAVE = "nombres_fr.json"
+OSM_DIAS = 7
+CERCA_M = 150
+log = logging.getLogger(__name__)
+_refrescando = threading.Lock()
+
+
+def compactar_osm(crudo: bytes) -> dict:
+    """Respuesta de Overpass -> {"ref": {id: nombre}, "pos": [[lat, lon, nombre]]}."""
+    ref, pos = {}, []
+    for e in json.loads(crudo)["elements"]:
+        t = e.get("tags", {})
+        nombre = (t.get("brand") or t.get("name") or t.get("operator") or "").strip()
+        if not nombre:
+            continue
+        if t.get("ref:FR:prix-carburants"):
+            ref[t["ref:FR:prix-carburants"].strip()] = nombre
+        c = e if "lat" in e else e.get("center")
+        if c:
+            pos.append([c["lat"], c["lon"], nombre])
+    return {"ref": ref, "pos": pos}
+
+
+def _celda(lat: float, lon: float) -> tuple[int, int]:
+    return round(lat * 100), round(lon * 100)  # ~1,1 km: 150 m caben en las 9 vecinas
+
+
+def nombrar(estaciones: list[Estacion], datos: dict) -> list[Estacion]:
+    """Pone rotulo a cada estacion: por id oficial, si no la mas cercana a < CERCA_M."""
+    celdas: dict[tuple[int, int], list] = {}
+    for la, lo, nombre in datos.get("pos", ()):
+        celdas.setdefault(_celda(la, lo), []).append((la, lo, nombre))
+    ref = datos.get("ref", {})
+    salida = []
+    for e in estaciones:
+        nombre = ref.get(e.id.removeprefix("FR"))
+        if not nombre:
+            ci, cj = _celda(e.lat, e.lon)
+            mejor = CERCA_M
+            for i in (-1, 0, 1):
+                for j in (-1, 0, 1):
+                    for la, lo, n in celdas.get((ci + i, cj + j), ()):
+                        d = 6371000 * math.hypot(math.radians(la - e.lat),
+                                                 math.radians(lo - e.lon) * math.cos(math.radians(e.lat)))
+                        if d < mejor:
+                            mejor, nombre = d, n
+        salida.append(replace(e, rotulo=nombre) if nombre else e)
+    return salida
+
+
+def _refrescar_osm() -> None:
+    try:
+        for url in OSM_URLS:
+            try:
+                req = urllib.request.Request(url, data=urllib.parse.urlencode({"data": OSM_CONSULTA}).encode(),
+                                             headers={"User-Agent": fuente.UA})
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    datos = compactar_osm(r.read())
+                if len(datos["ref"]) < 1000:
+                    raise FuenteError(f"solo {len(datos['ref'])} nombres")
+                fuente._guardar_cache(OSM_CLAVE, json.dumps(datos, ensure_ascii=False).encode())
+                log.info("nombres de Francia desde OSM: %d por id, %d por posicion", len(datos["ref"]), len(datos["pos"]))
+                return
+            except Exception as exc:  # noqa: BLE001 - sin nombres el bot sigue funcionando
+                log.warning("OSM %s: %s", urllib.parse.urlparse(url).netloc, exc)
+    finally:
+        _refrescando.release()
+
+
+def _nombres_osm() -> dict:
+    """Nombres en cache; si faltan o tienen mas de OSM_DIAS, se refrescan en segundo plano."""
+    cache = fuente._leer_cache(OSM_CLAVE)
+    if (cache is None or ahora() - cache[1] > timedelta(days=OSM_DIAS)) and _refrescando.acquire(blocking=False):
+        threading.Thread(target=_refrescar_osm, name="osm-fr", daemon=True).start()
+    return json.loads(cache[0]) if cache else {}
+
+
 def cargar_padron() -> Padron:
     """Padron frances con la misma politica de frescura que el espanol."""
-    return fuente.cargar_padron(FUENTES)
+    p = fuente.cargar_padron(FUENTES)
+    return replace(p, estaciones=nombrar(p.estaciones, _nombres_osm()))
